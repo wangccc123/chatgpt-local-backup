@@ -1,0 +1,11 @@
+# Local backup data (NEVER commit private conversations or attachments!)
+backups/
+exports/
+*.zip
+
+# Runtime logs & OS/Python artifacts
+*.log
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
