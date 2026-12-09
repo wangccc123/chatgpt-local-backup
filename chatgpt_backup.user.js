@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.4.0
+// @version      6.4.1
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  本地备份用户消息、最终答复和附件，过滤思考过程、工具参数和搜索引用标记，支持增量同步与附件续传。
@@ -1201,14 +1201,16 @@
       'color:#f1f5f9', 'padding:12px 15px',
       'border-radius:12px', 'font-size:12px', 'line-height:1.55', 'max-width:330px',
       'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif',
-      'white-space:pre-line', 'overflow:hidden'
+      'white-space:pre-line', 'overflow:hidden',
+      'opacity:0', 'transform:translateY(10px) scale(0.97)',
+      'transition:opacity 0.28s cubic-bezier(0.16,1,0.3,1), transform 0.28s cubic-bezier(0.16,1,0.3,1), border-color 0.25s'
     ].join(';');
     box.innerHTML = `
       <div style="position:absolute;top:0;left:0;width:55%;height:1.5px;background:linear-gradient(90deg,transparent,#38bdf8,#34d399,transparent);animation:cgptHudScan 2.4s linear infinite;"></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px;">
         <div style="display:flex;align-items:center;gap:7px;">
-          <span style="width:6px;height:6px;border-radius:50%;background:#22d3ee;box-shadow:0 0 8px #22d3ee;display:inline-block;"></span>
-          <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:0.6px;">VAULT // QUANTUM SYNC v6.4</span>
+          <span id="cgpt-sync-orb" style="width:6px;height:6px;border-radius:50%;background:#22d3ee;box-shadow:0 0 8px #22d3ee;display:inline-block;"></span>
+          <span id="cgpt-sync-title" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:0.6px;">VAULT // QUANTUM SYNC v6.4</span>
         </div>
       </div>
       <div id="cgpt-sync-text" style="color:#cbd5e1;font-size:11.5px;">正在连接本机备份核心...</div>
@@ -1218,6 +1220,19 @@
       </div>
     `;
     document.body.appendChild(box);
+    requestAnimationFrame(() => {
+      box.style.opacity = '1';
+      box.style.transform = 'translateY(0) scale(1)';
+    });
+
+    let autoCloseTimer = null;
+    const hideAndRemove = () => {
+      clearTimeout(autoCloseTimer);
+      box.style.opacity = '0';
+      box.style.transform = 'translateY(10px) scale(0.96)';
+      setTimeout(() => box.remove(), 300);
+    };
+
     box.querySelector('#cgpt-sync-min').onclick = (ev) => {
       const t = box.querySelector('#cgpt-sync-text');
       const hidden = t.style.display === 'none';
@@ -1230,18 +1245,31 @@
     };
     return {
       update: (txt) => {
+        clearTimeout(autoCloseTimer);
         const el = box.querySelector('#cgpt-sync-text');
         if (el) el.textContent = txt;
       },
-      done: (txt) => {
+      done: (txt, delayMs = 2600) => {
         const el = box.querySelector('#cgpt-sync-text');
         const btn = box.querySelector('#cgpt-sync-stop');
+        const orb = box.querySelector('#cgpt-sync-orb');
+        const titleEl = box.querySelector('#cgpt-sync-title');
         if (el) el.textContent = txt;
+        if (orb) {
+          orb.style.background = '#34d399';
+          orb.style.boxShadow = '0 0 8px #34d399';
+        }
+        if (titleEl) titleEl.style.color = '#34d399';
+        box.style.borderColor = 'rgba(52,211,153,0.45)';
         if (btn) {
           btn.textContent = '关闭';
           btn.style.background = 'rgba(16,185,129,0.88)';
           btn.style.borderColor = 'rgba(52,211,153,0.45)';
-          btn.onclick = () => box.remove();
+          btn.onclick = hideAndRemove;
+        }
+        clearTimeout(autoCloseTimer);
+        if (delayMs > 0) {
+          autoCloseTimer = setTimeout(hideAndRemove, delayMs);
         }
       },
     };
@@ -1326,12 +1354,12 @@
       if (pending) rows.push('待补附件 ' + pending + ' 项。');
       if (issues.length) rows.push('目录提示：' + issues.join('、'));
       if (renderError) rows.push('回填提示：' + renderError);
-      show().done(rows.join('\n'));
+      show().done(rows.join('\n'), incomplete ? 4500 : 2500);
     } catch (error) {
       if (signal.aborted) {
-        show().done('已中止。已写入 ' + synced + ' 条正文，待补附件下次继续。');
+        show().done('已中止。已写入 ' + synced + ' 条正文，待补附件下次继续。', 2500);
       } else if (!isAuto || toast) {
-        show().done('同步异常：' + error.message);
+        show().done('同步异常：' + error.message, 5000);
       } else {
         showHudCapsule('warn', 'VAULT // OFFLINE', '本机备份服务未响应', 4000);
       }
@@ -1486,7 +1514,7 @@
     try {
       const info = await serverRequest('GET', '/health');
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.4.0)\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.4.1)\n\n` +
         `📁 备份目录：\n${info.backupDir}\n\n` +
         `💬 已落盘对话：${info.conversations} 个\n` +
         `🖼️ 已落盘图片/附件：${info.assets} 个`
