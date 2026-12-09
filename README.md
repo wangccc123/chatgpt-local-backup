@@ -27,9 +27,10 @@
 
 ## 核心特性
 
-- **实时无感落盘 + 增量/断点全量同步**
-  - **日常聊天静默保存**：等待 GPT 流式输出完毕后自动抓取纯净结构化数据落盘，不弹下载框、不打断对话。
-  - **历史会话全量/增量同步**：自动扫描**普通会话**、**归档会话（Archived）**以及 **Projects（项目文件夹）** 内的全部历史对话。
+- **实时无感落盘 + 微缩科幻 HUD 状态胶囊 + 定时增量同步（v6.4.1）**
+  - **发消息级精准捕获**：直接挂钩会话发送事件，GPT 流式回复结束 1.2 秒内自动纯净落盘，7 秒后自动二次同步新生成的会话标题。
+  - **微缩科幻 HUD 悬浮提示**：右下角深空磨砂胶囊（鼠标穿透不挡操作），同步时自动浮现，落盘/对齐完成后变翠绿停留 2.5 秒自动隐藏。
+  - **跨设备定时自动增量同步**：每隔 45 分钟打开网页自动静默扫描**普通会话**、**归档会话（Archived）**及 **Projects（项目文件夹）**，无变更仅微胶囊轻闪，有手机端新会话自动补拉。
 - **完整保存图片与各类附件（防链接过期）**
   - 自动下载**用户上传的图片/文档（PDF、Excel、Word、HTML 等）**、**DALL·E / GPT 生成图片**以及 **Python 代码解释器沙盒文件（`sandbox:/mnt/data/...`）**。
   - 内置文件头二进制魔数嗅探（PNG / JPEG / GIF / WebP），自动修正 `application/octet-stream` 扩展名；跨会话与跨刷新哈希去重，同一附件永不重复下载；关闭网页后未下完的附件下次自动续传回填。
@@ -50,7 +51,7 @@
 
 ```mermaid
 flowchart LR
-    A["ChatGPT 网页端\n(Personal / Team / Projects)"] -->|"原生会话 API &\n实时监听 (Tampermonkey)"| B["油猴脚本 v6.3\n两阶段队列 & 纯净解析"]
+    A["ChatGPT 网页端\n(Personal / Team / Projects)"] -->|"原生会话 API &\n实时监听 (Tampermonkey)"| B["油猴脚本 v6.4\n科幻 HUD & 两阶段队列"]
     B -->|"仅本机回环 HTTP\n127.0.0.1:18765"| C["backup_server.py\n(Python 标准库 · 零依赖)"]
     C --> D["本地硬盘备份目录\nindex.html / html / markdown / assets / json"]
 ```
@@ -79,7 +80,7 @@ backups/
 ### 第 1 步：克隆项目并启动本机接收服务
 
 ```bash
-git clone https://github.com/<你的用户名>/chatgpt-local-backup.git
+git clone https://github.com/wangccc123/chatgpt-local-backup.git
 cd chatgpt-local-backup
 python3 backup_server.py
 ```

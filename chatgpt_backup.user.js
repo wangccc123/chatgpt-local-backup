@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.3.4
+// @version      6.4.1
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  本地备份用户消息、最终答复和附件，过滤思考过程、工具参数和搜索引用标记，支持增量同步与附件续传。
@@ -34,15 +34,19 @@
   const MAX_ASSET_BYTES = 25 * 1024 * 1024;
   const MIN_PACE = 2000;
   const MAX_PACE = 20000;
+  const AUTO_SYNC_INTERVAL_MS = 45 * 60 * 1000; // 每 45 分钟打开网页自动静默核对一次跨设备增量
 
   let capturedToken = null;
   let capturedWorkspaceId = null;
 
   let saveTimer = null;
+  let genWatchTimer = null;
   let lastSavedSig = '';
+  let lastObservedHref = '';
   let saveAfterSync = false;
   let isSyncing = false;
   let savingCurrent = false;
+  let cachedTotalConvs = null;
 
   const knownAssets = new Map(); // keyId -> filename
   const pendingAssets = new Set();
@@ -77,12 +81,45 @@
   let okStreak = 0;
   const jitter = () => pace + Math.floor(Math.random() * pace * 0.28);
 
-  // ==================== 零侵入拦截页面真实鉴权头 ====================
+  function isGeneratingReply() {
+    return Boolean(
+      document.querySelector(
+        '[data-testid="stop-button"], [data-testid="composer-stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]'
+      )
+    );
+  }
+
+  function watchGenerationFinish() {
+    clearInterval(genWatchTimer);
+    let ticks = 0;
+    genWatchTimer = setInterval(() => {
+      ticks++;
+      if (ticks > 240) { // 最长守护 6 分钟（兼容深度思考）
+        clearInterval(genWatchTimer);
+        genWatchTimer = null;
+        return;
+      }
+      if (!isGeneratingReply() && getConversationId()) {
+        clearInterval(genWatchTimer);
+        genWatchTimer = null;
+        // 回复刚结束 1.2 秒立即落盘一次，7 秒后再补一次（捕获 ChatGPT 异步自动生成的会话标题）
+        scheduleSave(1200);
+        setTimeout(() => scheduleSave(500), 7000);
+      }
+    }, 1500);
+  }
+
+  // ==================== 零侵入拦截页面真实鉴权头 & 捕获对话发送事件 ====================
   (function interceptAuth() {
     try {
       const origFetch = pageWin.fetch;
       pageWin.fetch = async function (resource, options) {
         try {
+          const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
+          const method = (options?.method || resource?.method || 'GET').toUpperCase();
+          if (method === 'POST' && /\/backend-api\/(?:f\/)?conversation(?:\?|$)/.test(urlStr)) {
+            watchGenerationFinish();
+          }
           const h = options?.headers;
           if (h) {
             const auth = h instanceof Headers ? h.get('Authorization') : (h.Authorization || h.authorization);
@@ -1004,28 +1041,198 @@
     return { items: Array.from(stubs.values()), issues };
   }
 
+  // ==================== 微缩科幻 HUD 状态胶囊 & 同步面板 ====================
+
+  let hudHideTimer = null;
+
+  function ensureHudStyles() {
+    if (document.getElementById('cgpt-scifi-hud-style')) return;
+    const style = document.createElement('style');
+    style.id = 'cgpt-scifi-hud-style';
+    style.textContent = `
+      @keyframes cgptHudScan {
+        0% { transform: translateX(-120%); }
+        100% { transform: translateX(220%); }
+      }
+      @keyframes cgptHudPulse {
+        0%, 100% { transform: scale(1); opacity: 0.95; }
+        50% { transform: scale(1.85); opacity: 0; }
+      }
+      #cgpt-hud-capsule {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        z-index: 999998;
+        pointer-events: none;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        height: 32px;
+        padding: 0 13px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, rgba(6, 11, 22, 0.88), rgba(12, 20, 36, 0.84));
+        backdrop-filter: blur(14px) saturate(170%);
+        -webkit-backdrop-filter: blur(14px) saturate(170%);
+        border: 1px solid rgba(56, 189, 248, 0.38);
+        box-shadow: 0 0 16px rgba(34, 211, 238, 0.16), 0 6px 20px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+        font-size: 11.5px;
+        letter-spacing: 0.2px;
+        overflow: hidden;
+        opacity: 0;
+        transform: translateY(8px) scale(0.96);
+        transition: opacity 0.26s cubic-bezier(0.16, 1, 0.3, 1), transform 0.26s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.25s;
+      }
+      #cgpt-hud-capsule.show {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+      #cgpt-hud-capsule.warn {
+        border-color: rgba(251, 146, 60, 0.55);
+        box-shadow: 0 0 16px rgba(251, 146, 60, 0.2), 0 6px 20px rgba(0, 0, 0, 0.38);
+      }
+      #cgpt-hud-capsule::before {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 55%;
+        height: 1.5px;
+        background: linear-gradient(90deg, transparent, #38bdf8, #34d399, transparent);
+        animation: cgptHudScan 2.2s linear infinite;
+      }
+      .cgpt-hud-orb-wrap {
+        position: relative;
+        width: 7px;
+        height: 7px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .cgpt-hud-orb {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #22d3ee;
+        box-shadow: 0 0 8px #22d3ee;
+      }
+      .cgpt-hud-orb-ring {
+        position: absolute;
+        inset: -2px;
+        border-radius: 50%;
+        border: 1px solid #22d3ee;
+        animation: cgptHudPulse 1.8s ease-out infinite;
+      }
+      #cgpt-hud-capsule.saved .cgpt-hud-orb { background: #34d399; box-shadow: 0 0 8px #34d399; }
+      #cgpt-hud-capsule.saved .cgpt-hud-orb-ring { border-color: #34d399; }
+      #cgpt-hud-capsule.warn .cgpt-hud-orb { background: #fb923c; box-shadow: 0 0 8px #fb923c; }
+      #cgpt-hud-capsule.warn .cgpt-hud-orb-ring { border-color: #fb923c; }
+      .cgpt-hud-tag {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10.5px;
+        font-weight: 700;
+        color: #38bdf8;
+        letter-spacing: 0.6px;
+      }
+      #cgpt-hud-capsule.saved .cgpt-hud-tag { color: #34d399; }
+      #cgpt-hud-capsule.warn .cgpt-hud-tag { color: #fb923c; }
+      .cgpt-hud-sep {
+        width: 1px;
+        height: 11px;
+        background: rgba(148, 163, 184, 0.28);
+      }
+      .cgpt-hud-msg {
+        color: #f1f5f9;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function showHudCapsule(mode, tag, text, durationMs = 2600) {
+    if (!document.body) return;
+    // 若大号批量同步面板正开着，则不叠放微胶囊
+    if (document.getElementById('cgpt-sync-toast')) return;
+    ensureHudStyles();
+
+    let el = document.getElementById('cgpt-hud-capsule');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'cgpt-hud-capsule';
+      el.innerHTML = `
+        <span class="cgpt-hud-orb-wrap"><span class="cgpt-hud-orb"></span><span class="cgpt-hud-orb-ring"></span></span>
+        <span class="cgpt-hud-tag"></span>
+        <span class="cgpt-hud-sep"></span>
+        <span class="cgpt-hud-msg"></span>
+      `;
+      document.body.appendChild(el);
+    }
+
+    el.className = mode === 'warn' ? 'warn' : mode === 'saved' ? 'saved' : '';
+    el.querySelector('.cgpt-hud-tag').textContent = tag;
+    el.querySelector('.cgpt-hud-msg').textContent = text;
+
+    requestAnimationFrame(() => el.classList.add('show'));
+    clearTimeout(hudHideTimer);
+    if (durationMs > 0) {
+      hudHideTimer = setTimeout(() => {
+        el.classList.remove('show');
+      }, durationMs);
+    }
+  }
+
   function createProgressToast(onStop) {
+    ensureHudStyles();
+    const mini = document.getElementById('cgpt-hud-capsule');
+    if (mini) mini.classList.remove('show');
+
     let box = document.getElementById('cgpt-sync-toast');
     if (box) box.remove();
     box = document.createElement('div');
     box.id = 'cgpt-sync-toast';
     box.style.cssText = [
-      'position:fixed', 'right:20px', 'bottom:20px', 'z-index:999999',
-      'background:#111827', 'color:#f9fafb', 'padding:14px 18px',
-      'border-radius:10px', 'box-shadow:0 8px 24px rgba(0,0,0,0.28)',
-      'font-size:13px', 'line-height:1.6', 'max-width:375px',
-      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-      'white-space:pre-line'
+      'position:fixed', 'right:18px', 'bottom:18px', 'z-index:999999',
+      'background:linear-gradient(145deg, rgba(7,12,24,0.92), rgba(14,23,42,0.89))',
+      'backdrop-filter:blur(16px) saturate(170%)', '-webkit-backdrop-filter:blur(16px) saturate(170%)',
+      'border:1px solid rgba(56,189,248,0.38)',
+      'box-shadow:0 0 22px rgba(34,211,238,0.16), 0 10px 28px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.08)',
+      'color:#f1f5f9', 'padding:12px 15px',
+      'border-radius:12px', 'font-size:12px', 'line-height:1.55', 'max-width:330px',
+      'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif',
+      'white-space:pre-line', 'overflow:hidden',
+      'opacity:0', 'transform:translateY(10px) scale(0.97)',
+      'transition:opacity 0.28s cubic-bezier(0.16,1,0.3,1), transform 0.28s cubic-bezier(0.16,1,0.3,1), border-color 0.25s'
     ].join(';');
     box.innerHTML = `
-      <div style="font-weight:700;margin-bottom:4px;">🛡️ ChatGPT 本地备份 v6.3.4</div>
-      <div id="cgpt-sync-text">正在连接本机备份目录...</div>
+      <div style="position:absolute;top:0;left:0;width:55%;height:1.5px;background:linear-gradient(90deg,transparent,#38bdf8,#34d399,transparent);animation:cgptHudScan 2.4s linear infinite;"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px;">
+        <div style="display:flex;align-items:center;gap:7px;">
+          <span id="cgpt-sync-orb" style="width:6px;height:6px;border-radius:50%;background:#22d3ee;box-shadow:0 0 8px #22d3ee;display:inline-block;"></span>
+          <span id="cgpt-sync-title" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:0.6px;">VAULT // QUANTUM SYNC v6.4</span>
+        </div>
+      </div>
+      <div id="cgpt-sync-text" style="color:#cbd5e1;font-size:11.5px;">正在连接本机备份核心...</div>
       <div style="margin-top:8px;display:flex;gap:6px;justify-content:flex-end;">
-        <button id="cgpt-sync-min" style="background:#374151;color:#fff;border:none;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px;">收起</button>
-        <button id="cgpt-sync-stop" style="background:#ef4444;color:#fff;border:none;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px;">停止同步</button>
+        <button id="cgpt-sync-min" style="background:rgba(51,65,85,0.65);color:#cbd5e1;border:1px solid rgba(148,163,184,0.25);border-radius:6px;padding:3px 9px;cursor:pointer;font-size:11px;">收起</button>
+        <button id="cgpt-sync-stop" style="background:rgba(239,68,68,0.85);color:#fff;border:1px solid rgba(248,113,113,0.4);border-radius:6px;padding:3px 9px;cursor:pointer;font-size:11px;">中止</button>
       </div>
     `;
     document.body.appendChild(box);
+    requestAnimationFrame(() => {
+      box.style.opacity = '1';
+      box.style.transform = 'translateY(0) scale(1)';
+    });
+
+    let autoCloseTimer = null;
+    const hideAndRemove = () => {
+      clearTimeout(autoCloseTimer);
+      box.style.opacity = '0';
+      box.style.transform = 'translateY(10px) scale(0.96)';
+      setTimeout(() => box.remove(), 300);
+    };
+
     box.querySelector('#cgpt-sync-min').onclick = (ev) => {
       const t = box.querySelector('#cgpt-sync-text');
       const hidden = t.style.display === 'none';
@@ -1034,29 +1241,43 @@
     };
     box.querySelector('#cgpt-sync-stop').onclick = () => {
       onStop();
-      box.querySelector('#cgpt-sync-text').textContent = '正在停止，已落盘的数据已安全保存...';
+      box.querySelector('#cgpt-sync-text').textContent = '正在中止，已落盘数据安全保留...';
     };
     return {
       update: (txt) => {
+        clearTimeout(autoCloseTimer);
         const el = box.querySelector('#cgpt-sync-text');
         if (el) el.textContent = txt;
       },
-      done: (txt) => {
+      done: (txt, delayMs = 2600) => {
         const el = box.querySelector('#cgpt-sync-text');
         const btn = box.querySelector('#cgpt-sync-stop');
+        const orb = box.querySelector('#cgpt-sync-orb');
+        const titleEl = box.querySelector('#cgpt-sync-title');
         if (el) el.textContent = txt;
+        if (orb) {
+          orb.style.background = '#34d399';
+          orb.style.boxShadow = '0 0 8px #34d399';
+        }
+        if (titleEl) titleEl.style.color = '#34d399';
+        box.style.borderColor = 'rgba(52,211,153,0.45)';
         if (btn) {
           btn.textContent = '关闭';
-          btn.style.background = '#10b981';
-          btn.onclick = () => box.remove();
+          btn.style.background = 'rgba(16,185,129,0.88)';
+          btn.style.borderColor = 'rgba(52,211,153,0.45)';
+          btn.onclick = hideAndRemove;
+        }
+        clearTimeout(autoCloseTimer);
+        if (delayMs > 0) {
+          autoCloseTimer = setTimeout(hideAndRemove, delayMs);
         }
       },
     };
   }
 
-  async function syncAllToDisk(includeUpdates = false) {
+  async function syncAllToDisk(includeUpdates = false, isAuto = false) {
     if (isSyncing || !tryAcquireLock()) {
-      alert('已有同步任务在运行。');
+      if (!isAuto) alert('已有同步任务在运行。');
       return;
     }
     isSyncing = true;
@@ -1071,11 +1292,19 @@
       if (!toast) toast = createProgressToast(() => controller.abort());
       return toast;
     }
-    const setStatus = (message) => show().update(message);
+    // 自动静默核对阶段：尚未确认有新会话前，只更新微缩胶囊，不弹大面板
+    const setStatus = (message, forcePanel = false) => {
+      if (!isAuto || forcePanel || toast) {
+        show().update(message);
+      } else {
+        showHudCapsule('info', 'VAULT // SCAN', '云端增量核对中...', 4000);
+      }
+    };
     try {
       setStatus('正在读取本机备份索引…');
       const disk = await readDiskStatus();
-      setStatus('硬盘已有 ' + Object.keys(disk).length + ' 条会话，正在核对当前空间目录');
+      cachedTotalConvs = Object.keys(disk).length;
+      setStatus('硬盘已有 ' + cachedTotalConvs + ' 条会话，正在核对当前空间目录');
       const headers = await buildApiHeaders();
       const { items, issues } = await collectAllConversationStubs(headers, setStatus, signal);
       items.forEach((item) => visibleIds.add(item.id));
@@ -1084,14 +1313,22 @@
       const changed = items.filter((item) =>
         includeUpdates ? needsBackup(item, disk) : !Object.hasOwn(disk, item.id));
       skipped = items.length - changed.length;
+      const pendingBefore = pendingTasks(visibleIds).filter(({ task }) => task.contentRevision === CONTENT_REVISION).length;
+
+      // 自动增量模式下：如果云端没有任何新增/变更，也没有待补附件，仅用科幻微胶囊轻闪提示，不留弹窗！
+      if (isAuto && changed.length === 0 && pendingBefore === 0 && !issues.length) {
+        showHudCapsule('saved', 'VAULT // IN SYNC', `云端已同步 · ${cachedTotalConvs} 篇`, 2600);
+        return;
+      }
+
       const attempted = new Set();
-      const resumed = await finishAssets(visibleIds, headers, setStatus, signal, attempted);
+      const resumed = await finishAssets(visibleIds, headers, (m) => setStatus(m, true), signal, attempted);
       for (const [i, item] of changed.entries()) {
         signal.throwIfAborted();
-        setStatus('已跳过 ' + skipped + ' 条已有会话；本次待处理 ' + changed.length +
-          ' 条，正在保存其中第 ' + (i + 1) + ' 条\n' + item.title.slice(0, 32));
+        setStatus('已跳过 ' + skipped + ' 条；待同步 ' + changed.length +
+          ' 条，正在写入第 ' + (i + 1) + ' 条\n' + item.title.slice(0, 30), true);
         try {
-          const result = await saveDetail(item, headers, disk, (s) => setStatus('会话接口冷却，' + s + ' 秒后继续'), signal, oldTasks.get(item.id));
+          const result = await saveDetail(item, headers, disk, (s) => setStatus('接口冷却，' + s + ' 秒后继续', true), signal, oldTasks.get(item.id));
           if (result === 'written') synced++;
           else skipped++;
         } catch (error) {
@@ -1101,28 +1338,30 @@
         }
         if (i + 1 < changed.length) await pause(jitter(), signal);
       }
-      const completed = await finishAssets(visibleIds, headers, setStatus, signal, attempted);
+      const completed = await finishAssets(visibleIds, headers, (m) => setStatus(m, true), signal, attempted);
       const pending = completed.pending;
       const renderError = completed.renderError || resumed.renderError;
       signal.throwIfAborted();
       const incomplete = issues.length || bodyFailures || pending || renderError;
       if (!items.length && !issues.length) {
-        show().done('扫描完成，当前空间没有历史对话。');
+        if (!isAuto) show().done('扫描完成，当前空间没有历史对话。');
         return;
       }
       const rows = [
-        incomplete ? '同步未全部完成。' : '✅ 同步完成。',
-        '正文写入 ' + synced + ' 条，跳过已有 ' + skipped + ' 条，失败 ' + bodyFailures + ' 条。',
-        '已扫描会话中待下载或回填的附件 ' + pending + ' 项。',
+        incomplete ? '同步未全部完成。' : '✅ 增量同步完成。',
+        '新增/更新 ' + synced + ' 条，已对齐 ' + skipped + ' 条' + (bodyFailures ? '，失败 ' + bodyFailures + ' 条' : '') + '。',
       ];
-      if (issues.length) rows.push('列表扫描不完整：' + issues.join('、'));
-      if (renderError) rows.push('附件链接回填失败：' + renderError);
-      show().done(rows.join('\n'));
+      if (pending) rows.push('待补附件 ' + pending + ' 项。');
+      if (issues.length) rows.push('目录提示：' + issues.join('、'));
+      if (renderError) rows.push('回填提示：' + renderError);
+      show().done(rows.join('\n'), incomplete ? 4500 : 2500);
     } catch (error) {
       if (signal.aborted) {
-        show().done('已停止。已确认写入 ' + synced + ' 条正文，已登记的附件下次同步继续。');
+        show().done('已中止。已写入 ' + synced + ' 条正文，待补附件下次继续。', 2500);
+      } else if (!isAuto || toast) {
+        show().done('同步异常：' + error.message, 5000);
       } else {
-        show().done('同步失败：' + error.message);
+        showHudCapsule('warn', 'VAULT // OFFLINE', '本机备份服务未响应', 4000);
       }
     } finally {
       isSyncing = false;
@@ -1148,8 +1387,8 @@
       if (force) alert('请先打开要保存的对话。');
       return;
     }
-    if (!force && document.querySelector('[data-testid="stop-button"]')) {
-      scheduleSave();
+    if (!force && isGeneratingReply()) {
+      scheduleSave(2500);
       return;
     }
 
@@ -1165,6 +1404,7 @@
         ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(signature))),
             (b) => b.toString(16).padStart(2, '0')).join('') : null;
       const disk = await readDiskStatus();
+      cachedTotalConvs = Object.keys(disk).length;
       const entry = disk[id];
       const viewKey = 'saved-view-v634/' + id;
       const view = GM_getValue(viewKey, null);
@@ -1187,6 +1427,11 @@
         digest, revision: checkpoint.writeRevision, version: checkpoint.version,
       });
       const { pending, renderError } = await finishAssets(new Set([id]), headers);
+      if (result === 'written') {
+        const totalNow = entry == null ? (cachedTotalConvs || 0) + 1 : (cachedTotalConvs || Object.keys(disk).length);
+        cachedTotalConvs = totalNow;
+        showHudCapsule('saved', 'VAULT // SAVED', `已实时落盘 · ${totalNow} 篇`, 2600);
+      }
       if (force) {
         if (pending || renderError) {
           alert('正文已写入。还有 ' + pending + ' 项附件待下载或回填。' + (renderError || '下次同步将重试。'));
@@ -1202,9 +1447,26 @@
     }
   }
 
-  function scheduleSave() {
+  function scheduleSave(delayMs = 3000) {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => saveCurrentConversationToDisk(false), 4000);
+    saveTimer = setTimeout(() => saveCurrentConversationToDisk(false), delayMs);
+  }
+
+  async function announceStartupAndAutoSync() {
+    try {
+      const info = await serverRequest('GET', '/health');
+      cachedTotalConvs = info.conversations;
+      showHudCapsule('info', 'VAULT // ONLINE', `守护就绪 · ${info.conversations} 篇`, 2800);
+
+      // 定时自动增量同步（每 45 分钟打开网页时静默核对一次手机端/跨设备新增或漏网会话）
+      const lastAutoTs = Number(localStorage.getItem('cgpt_last_autosync_ts') || '0');
+      if (Date.now() - lastAutoTs >= AUTO_SYNC_INTERVAL_MS) {
+        localStorage.setItem('cgpt_last_autosync_ts', String(Date.now()));
+        setTimeout(() => syncAllToDisk(true, true), 3500);
+      }
+    } catch {
+      showHudCapsule('warn', 'VAULT // OFFLINE', '本机备份服务未启动', 4500);
+    }
   }
 
   function initWatcher() {
@@ -1212,22 +1474,37 @@
       setTimeout(initWatcher, 500);
       return;
     }
-    const selector = '[data-message-author-role], [data-testid="stop-button"]';
-    const observer = new MutationObserver((records) => {
-      const relevant = records.some((r) =>
-        (r.target.parentElement?.closest(selector) || r.target.closest?.(selector)) ||
-        [...r.addedNodes, ...r.removedNodes].some((n) => n.matches?.(selector) || n.querySelector?.(selector)));
-      if (relevant) scheduleSave();
+    lastObservedHref = location.href;
+
+    // 1. 全量 DOM 变化防抖监听（包含属性变化与停止按钮状态切换，不再漏掉流式结束时机）
+    const observer = new MutationObserver(() => {
+      if (location.href !== lastObservedHref) {
+        lastObservedHref = location.href;
+        lastSavedSig = '';
+      }
+      scheduleSave(3000);
     });
     observer.observe(document.body, { childList: true, characterData: true, subtree: true });
-    scheduleSave();
+
+    // 2. 12 秒轻量心跳兜底（无变化时内存签名比对 0 网络开销，彻底杜绝新会话 pushState 或异步改标题漏存）
+    setInterval(() => {
+      if (location.href !== lastObservedHref) {
+        lastObservedHref = location.href;
+        lastSavedSig = '';
+      }
+      saveCurrentConversationToDisk(false);
+    }, 12000);
+
+    // 3. 页面启动科幻 HUD 在线提示 + 跨设备定时增量检查
+    setTimeout(announceStartupAndAutoSync, 1200);
+    scheduleSave(2500);
   }
 
   initWatcher();
 
   // ==================== 篡改猴菜单 ====================
 
-  GM_registerMenuCommand('🛡️ 继续备份：只补硬盘缺少的会话', () => syncAllToDisk(false));
+  GM_registerMenuCommand('🛡️ 继续备份：只补硬盘缺少的会话', () => syncAllToDisk(false, false));
 
   GM_registerMenuCommand('📦 一键打包下载整个本地文件夹 (ZIP)', () => {
     window.open(SERVER + '/export-zip', '_blank');
@@ -1237,7 +1514,7 @@
     try {
       const info = await serverRequest('GET', '/health');
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.3.4)\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.4.1)\n\n` +
         `📁 备份目录：\n${info.backupDir}\n\n` +
         `💬 已落盘对话：${info.conversations} 个\n` +
         `🖼️ 已落盘图片/附件：${info.assets} 个`
@@ -1248,5 +1525,5 @@
   });
 
   GM_registerMenuCommand('💾 立即保存当前对话到本地文件夹', () => saveCurrentConversationToDisk(true));
-  GM_registerMenuCommand('🔄 同步新增及已更新的会话', () => syncAllToDisk(true));
+  GM_registerMenuCommand('🔄 同步新增及已更新的会话', () => syncAllToDisk(true, false));
 })();

@@ -1108,7 +1108,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "backupDir": str(BACKUP_DIR),
-                    "version": "6.3.4",
+                    "version": "6.4.1",
                     "conversations": len(index),
                     "assets": assets,
                 },
