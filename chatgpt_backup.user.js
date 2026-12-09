@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.4.1
+// @version      6.4.2
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  本地备份用户消息、最终答复和附件，过滤思考过程、工具参数和搜索引用标记，支持增量同步与附件续传。
@@ -40,12 +40,17 @@
   let capturedWorkspaceId = null;
 
   let saveTimer = null;
+  let recentRadarTimer = null;
   let genWatchTimer = null;
   let lastSavedSig = '';
   let lastObservedHref = '';
+  let lastActivityTs = Date.now();
+  let consecutiveGenSkips = 0;
+  let unchangedRetries = 0;
   let saveAfterSync = false;
   let isSyncing = false;
   let savingCurrent = false;
+  let radarRunning = false;
   let cachedTotalConvs = null;
 
   const knownAssets = new Map(); // keyId -> filename
@@ -82,11 +87,8 @@
   const jitter = () => pace + Math.floor(Math.random() * pace * 0.28);
 
   function isGeneratingReply() {
-    return Boolean(
-      document.querySelector(
-        '[data-testid="stop-button"], [data-testid="composer-stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]'
-      )
-    );
+    const btn = document.querySelector('[data-testid="stop-button"], [data-testid="composer-stop-button"]');
+    return Boolean(btn && btn.offsetParent !== null);
   }
 
   function watchGenerationFinish() {
@@ -94,19 +96,24 @@
     let ticks = 0;
     genWatchTimer = setInterval(() => {
       ticks++;
-      if (ticks > 240) { // 最长守护 6 分钟（兼容深度思考）
+      if (ticks > 240) {
         clearInterval(genWatchTimer);
         genWatchTimer = null;
         return;
       }
-      if (!isGeneratingReply() && getConversationId()) {
+      if (!isGeneratingReply()) {
         clearInterval(genWatchTimer);
         genWatchTimer = null;
-        // 回复刚结束 1.2 秒立即落盘一次，7 秒后再补一次（捕获 ChatGPT 异步自动生成的会话标题）
+        lastSavedSig = ''; // 强制重新核对远端最新消息
         scheduleSave(1200);
-        setTimeout(() => scheduleSave(500), 7000);
+        scheduleRecentRadar(3500);
+        setTimeout(() => {
+          lastSavedSig = '';
+          scheduleSave(500);
+          scheduleRecentRadar(2000);
+        }, 7500);
       }
-    }, 1500);
+    }, 1200);
   }
 
   // ==================== 零侵入拦截页面真实鉴权头 & 捕获对话发送事件 ====================
@@ -382,7 +389,7 @@
     for (let attempt = 0; attempt < 6; attempt++) {
       await waitForCooldown(onWaitMsg, signal);
       signal?.throwIfAborted();
-      const r = await pageFetch(url, { credentials: 'include', headers, signal });
+      const r = await pageFetch(url, { credentials: 'include', cache: 'no-store', headers, signal });
       if (r.status !== 429) {
         okStreak = r.ok ? okStreak + 1 : 0;
         if (okStreak >= 8 && pace > MIN_PACE) {
@@ -1373,13 +1380,29 @@
     }
   }
 
-  // ==================== 日常当前聊天实时静默落盘 ====================
+  // ==================== 日常当前聊天实时静默落盘 + 最近活跃会话极速雷达 ====================
+
+  function buildPageSignature(id) {
+    const nodes = Array.from(document.querySelectorAll('[data-message-author-role]'));
+    if (nodes.length > 0) {
+      return JSON.stringify([id, document.title, nodes.map((n) => [
+        n.getAttribute('data-message-id'),
+        n.getAttribute('data-message-author-role'),
+        (n.innerText || '').length,
+        (n.innerText || '').slice(-120),
+      ])]);
+    }
+    // 兜底：即使 ChatGPT 前端调整了 data-message-author-role 属性，也能通过主容器文本变化精准感知新回复
+    const mainEl = document.querySelector('main') || document.body;
+    const txt = mainEl ? (mainEl.innerText || '') : '';
+    return JSON.stringify([id, document.title, txt.length, txt.slice(-200)]);
+  }
 
   async function saveCurrentConversationToDisk(force = false) {
     if (isSyncing || savingCurrent) {
       if (force) alert('另一个保存任务正在运行，请在结束后再试。');
       else if (isSyncing) saveAfterSync = true;
-      else scheduleSave();
+      else scheduleSave(2000);
       return;
     }
     const id = getConversationId();
@@ -1387,56 +1410,59 @@
       if (force) alert('请先打开要保存的对话。');
       return;
     }
-    if (!force && isGeneratingReply()) {
-      scheduleSave(2500);
+    if (!force && isGeneratingReply() && consecutiveGenSkips < 4) {
+      consecutiveGenSkips++;
+      scheduleSave(2000);
       return;
     }
+    consecutiveGenSkips = 0;
 
-    const nodes = Array.from(document.querySelectorAll('[data-message-author-role]'));
-    if (!force && !nodes.length) return;
-    const signature = JSON.stringify([id, document.title, nodes.map((n) => [
-      n.getAttribute('data-message-id'), n.getAttribute('data-message-author-role'), n.innerText || '',
-    ])]);
+    const signature = buildPageSignature(id);
     if (!force && signature === lastSavedSig) return;
     savingCurrent = true;
     try {
-      const digest = globalThis.crypto?.subtle
-        ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(signature))),
-            (b) => b.toString(16).padStart(2, '0')).join('') : null;
       const disk = await readDiskStatus();
       cachedTotalConvs = Object.keys(disk).length;
       const entry = disk[id];
-      const viewKey = 'saved-view-v634/' + id;
-      const view = GM_getValue(viewKey, null);
-      if (!force && digest && entry != null && view?.digest === digest &&
-          view.revision === (entry?.writeRevision ?? null) &&
-          view.version === versionTime(entry?.remoteUpdateTime ?? entry)) {
-        lastSavedSig = signature;
-        return;
-      }
       const headers = await buildApiHeaders();
       const oldKeys = oldTaskKeysByConversation(new Set([id])).get(id);
+      if (!force) {
+        showHudCapsule('info', 'VAULT // SYNCING', '正在实时落盘...', 3500);
+      }
       const result = await saveDetail({ id }, headers, disk, undefined, undefined, oldKeys);
       if (result === 'stale') {
         if (force) alert('硬盘上已有较新或同时写入的备份，已保留该版本。');
         return;
       }
+      if (result === 'unchanged') {
+        // 刚回答完但远端接口可能延迟 1~2 秒才提交新节点：不锁死签名，4 秒后自动复核一次
+        if (!force && unchangedRetries < 2) {
+          unchangedRetries++;
+          showHudCapsule('saved', 'VAULT // IN SYNC', `当前对话已对齐 · ${cachedTotalConvs} 篇`, 1800);
+          setTimeout(() => saveCurrentConversationToDisk(false), 4000);
+        } else {
+          unchangedRetries = 0;
+          lastSavedSig = signature;
+          if (force) alert('当前对话已在硬盘上，内容相同。');
+        }
+        return;
+      }
+
+      unchangedRetries = 0;
       lastSavedSig = signature;
-      const checkpoint = GM_getValue(CHECKPOINT_PREFIX + id, null);
-      if (digest && checkpoint) GM_setValue(viewKey, {
-        digest, revision: checkpoint.writeRevision, version: checkpoint.version,
-      });
       const { pending, renderError } = await finishAssets(new Set([id]), headers);
       if (result === 'written') {
-        const totalNow = entry == null ? (cachedTotalConvs || 0) + 1 : (cachedTotalConvs || Object.keys(disk).length);
+        const latestInfo = await serverRequest('GET', '/health').catch(() => null);
+        const totalNow = latestInfo?.conversations ?? (entry == null ? (cachedTotalConvs || 0) + 1 : cachedTotalConvs);
         cachedTotalConvs = totalNow;
-        showHudCapsule('saved', 'VAULT // SAVED', `已实时落盘 · ${totalNow} 篇`, 2600);
+        const shortTitle = (document.title || '当前对话').replace(/\s*[-|]\s*ChatGPT\s*$/i, '').trim().slice(0, 14);
+        showHudCapsule('saved', 'VAULT // SAVED', `已落盘《${shortTitle || '新对话'}》· ${totalNow} 篇`, 2800);
       }
       if (force) {
         if (pending || renderError) {
           alert('正文已写入。还有 ' + pending + ' 项附件待下载或回填。' + (renderError || '下次同步将重试。'));
         } else {
-          alert(result === 'unchanged' ? '当前对话已在硬盘上，内容相同。' : '✅ 当前对话及附件已写入本地备份。');
+          alert('✅ 当前对话及附件已写入本地备份。');
         }
       }
     } catch (error) {
@@ -1447,9 +1473,75 @@
     }
   }
 
-  function scheduleSave(delayMs = 3000) {
+  // 极轻量最近 8 条雷达：仅 1 个列表请求，实时兜底捕获新建对话、改标题、或其他窗口刚聊完的会话（无需等 45 分钟！）
+  async function quickSyncRecentConversations() {
+    if (isSyncing || savingCurrent || radarRunning) return;
+    if (document.visibilityState === 'hidden') return;
+    if (isGeneratingReply()) return;
+    // 距离上次页面活动超过 3 分钟则静默休眠，0 请求
+    if (Date.now() - lastActivityTs > 3 * 60 * 1000) return;
+
+    radarRunning = true;
+    try {
+      const disk = await readDiskStatus();
+      cachedTotalConvs = Object.keys(disk).length;
+      const headers = await buildApiHeaders();
+      const r = await pageFetch('/backend-api/conversations?offset=0&limit=8&order=updated', {
+        credentials: 'include',
+        cache: 'no-store',
+        headers,
+      });
+      if (!r.ok) return;
+      const data = await r.json();
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const toSync = items.filter((it) => it?.id && (!Object.hasOwn(disk, it.id) || needsBackup(it, disk)));
+      if (!toSync.length) return;
+
+      showHudCapsule('info', 'VAULT // SYNCING', `发现 ${toSync.length} 条新变动，正在落盘...`, 5000);
+      let wroteCount = 0;
+      let latestTitle = '';
+      for (const item of toSync.slice(0, 4)) {
+        const oldKeys = oldTaskKeysByConversation(new Set([item.id])).get(item.id);
+        const res = await saveDetail(item, headers, disk, undefined, undefined, oldKeys);
+        if (res === 'written') {
+          wroteCount++;
+          latestTitle = (item.title || '新对话').slice(0, 14);
+        }
+        await finishAssets(new Set([item.id]), headers);
+      }
+      if (wroteCount > 0) {
+        const info = await serverRequest('GET', '/health').catch(() => null);
+        cachedTotalConvs = info?.conversations ?? cachedTotalConvs;
+        showHudCapsule(
+          'saved',
+          'VAULT // SAVED',
+          wroteCount === 1
+            ? `已落盘《${latestTitle}》· ${cachedTotalConvs} 篇`
+            : `已实时同步 ${wroteCount} 条更新 · ${cachedTotalConvs} 篇`,
+          2800
+        );
+      }
+    } catch (e) {
+      console.debug('[ChatGPT落盘备份] 实时雷达跳过:', e);
+    } finally {
+      radarRunning = false;
+    }
+  }
+
+  function scheduleRecentRadar(delayMs = 4500) {
+    clearTimeout(recentRadarTimer);
+    recentRadarTimer = setTimeout(quickSyncRecentConversations, delayMs);
+  }
+
+  function scheduleSave(delayMs = 2200) {
+    lastActivityTs = Date.now();
+    // 节流保护：如果定时器已在排队中，不无限推迟，确保流式输出期间和结束时都能准时触发
+    if (saveTimer && delayMs >= 2000) return;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => saveCurrentConversationToDisk(false), delayMs);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveCurrentConversationToDisk(false);
+    }, delayMs);
   }
 
   async function announceStartupAndAutoSync() {
@@ -1476,28 +1568,38 @@
     }
     lastObservedHref = location.href;
 
-    // 1. 全量 DOM 变化防抖监听（包含属性变化与停止按钮状态切换，不再漏掉流式结束时机）
-    const observer = new MutationObserver(() => {
+    // 1. 页面变化监听（过滤掉我们自己的 HUD 胶囊节点，避免自我触发重置定时器）
+    const observer = new MutationObserver((records) => {
+      const onlySelf = records.every((r) => {
+        const el = r.target?.nodeType === 1 ? r.target : r.target?.parentElement;
+        return el?.closest?.('#cgpt-hud-capsule, #cgpt-sync-toast, #cgpt-scifi-hud-style');
+      });
+      if (onlySelf) return;
+
       if (location.href !== lastObservedHref) {
         lastObservedHref = location.href;
         lastSavedSig = '';
       }
-      scheduleSave(3000);
+      scheduleSave(2200);
+      scheduleRecentRadar(5500);
     });
     observer.observe(document.body, { childList: true, characterData: true, subtree: true });
 
-    // 2. 12 秒轻量心跳兜底（无变化时内存签名比对 0 网络开销，彻底杜绝新会话 pushState 或异步改标题漏存）
+    // 2. 8 秒单会话巡检 + 25 秒活跃期最近 8 条增量雷达（彻底做到每聊完一句几秒内全自动落盘，无需手动点、无需等 1 小时！）
     setInterval(() => {
       if (location.href !== lastObservedHref) {
         lastObservedHref = location.href;
         lastSavedSig = '';
       }
       saveCurrentConversationToDisk(false);
-    }, 12000);
+    }, 8000);
 
-    // 3. 页面启动科幻 HUD 在线提示 + 跨设备定时增量检查
-    setTimeout(announceStartupAndAutoSync, 1200);
-    scheduleSave(2500);
+    setInterval(quickSyncRecentConversations, 25000);
+
+    // 3. 页面启动科幻 HUD 在线提示 + 首次立刻跑一次最近 8 条快速核对（秒补刚漏掉的会话）+ 45 分钟全库深度核对
+    setTimeout(announceStartupAndAutoSync, 1000);
+    setTimeout(quickSyncRecentConversations, 2800);
+    scheduleSave(2000);
   }
 
   initWatcher();
@@ -1514,7 +1616,7 @@
     try {
       const info = await serverRequest('GET', '/health');
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.4.1)\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.4.2)\n\n` +
         `📁 备份目录：\n${info.backupDir}\n\n` +
         `💬 已落盘对话：${info.conversations} 个\n` +
         `🖼️ 已落盘图片/附件：${info.assets} 个`
