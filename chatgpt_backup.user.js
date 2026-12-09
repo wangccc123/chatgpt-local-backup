@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.4.2
+// @version      6.4.3
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  本地备份用户消息、最终答复和附件，过滤思考过程、工具参数和搜索引用标记，支持增量同步与附件续传。
@@ -592,11 +592,13 @@
           meta.is_reasoning || meta.is_thinking || channel === 'analysis') continue;
 
       if (role === 'tool') {
-        const generator = /^(?:dalle|image_gen|imagegen|python|python_user_visible|code_interpreter)(?:[./]|$)/i;
-        if (generator.test(msg.author?.name || '') && meta.command !== 'context_stuff') {
+        const generator = /^(?:dalle|image_gen|imagegen|python|python_user_visible|code_interpreter|t2i)(?:[./]|$)/i;
+        const hasImagePointer = ct === 'multimodal_text' && Array.isArray(contentObj.parts) &&
+          contentObj.parts.some((p) => p && typeof p === 'object' && p.asset_pointer && (p.content_type === 'image_asset_pointer' || p.width));
+        if ((generator.test(msg.author?.name || '') || hasImagePointer) && meta.command !== 'context_stuff') {
           if (ct === 'multimodal_text' && Array.isArray(contentObj.parts)) {
             for (const p of contentObj.parts) {
-              if (p && typeof p === 'object' && p.content_type === 'image_asset_pointer' && p.asset_pointer) {
+              if (p && typeof p === 'object' && p.asset_pointer && (p.content_type === 'image_asset_pointer' || p.width)) {
                 const ref = registerFilePointer(p.asset_pointer, 'generated_image.png', true);
                 if (ref) {
                   pendingToolAssets.push({ keyId: ref.keyId, filename: ref.filename, isImage: true });
@@ -613,6 +615,17 @@
                   pendingToolImageMd.push(`![chart](${ref.refPath})`);
                 }
               }
+            }
+          }
+          const toolAtts = Array.isArray(msg.metadata?.attachments) ? msg.metadata.attachments : [];
+          for (const att of toolAtts) {
+            if (!att?.id) continue;
+            const isImg = /^image\//i.test(att.mime_type || '');
+            if (!isImg) continue;
+            const ref = registerFilePointer(att.id, att.name || 'generated_image.png', true);
+            if (ref && !pendingToolAssets.some((a) => a.keyId === ref.keyId)) {
+              pendingToolAssets.push({ keyId: ref.keyId, filename: ref.filename, isImage: true });
+              pendingToolImageMd.push(`![${att.name || 'generated_image'}](${ref.refPath})`);
             }
           }
         }
