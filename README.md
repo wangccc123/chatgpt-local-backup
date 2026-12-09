@@ -79,7 +79,7 @@ backups/
 ### 第 1 步：克隆项目并启动本机接收服务
 
 ```bash
-git clone https://github.com/<你的用户名>/chatgpt-local-backup.git
+git clone https://github.com/wangccc123/chatgpt-local-backup.git
 cd chatgpt-local-backup
 python3 backup_server.py
 ```
