@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.5.0
+// @version      6.5.1
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  本地备份用户消息、最终答复和附件，支持多账号与多工作空间自动分目录隔离备份，增量同步与附件续传。
@@ -38,6 +38,8 @@
 
   let capturedToken = null;
   let capturedWorkspaceId = null;
+  let capturedWorkspaceTs = 0;
+  let cookieWorkspaceChangeTs = 0;
 
   // 多账号 / 多空间运行时上下文
   let currentAccountInfo = null; // { id, label, sub, fetchedAt, sessionAccountId, sessionStructure }
@@ -136,6 +138,28 @@
     }
   }
 
+  function readHeaderValue(headersInit, name) {
+    if (!headersInit) return '';
+    const target = name.toLowerCase();
+    if (headersInit instanceof Headers) {
+      return headersInit.get(name) || headersInit.get(target) || '';
+    }
+    if (Array.isArray(headersInit)) {
+      for (const pair of headersInit) {
+        if (Array.isArray(pair) && String(pair[0] || '').toLowerCase() === target) {
+          return String(pair[1] || '');
+        }
+      }
+      return '';
+    }
+    if (typeof headersInit === 'object') {
+      for (const [k, v] of Object.entries(headersInit)) {
+        if (k.toLowerCase() === target) return String(v || '');
+      }
+    }
+    return '';
+  }
+
   // ==================== 零侵入拦截页面真实鉴权头 & 捕获对话发送与空间切换事件 ====================
   (function interceptAuth() {
     try {
@@ -148,9 +172,10 @@
           if (method === 'POST' && /\/backend-api\/(?:f\/)?conversation(?:\?|$)/.test(urlStr)) {
             watchGenerationFinish();
           }
-          const h = options?.headers;
-          if (isBackendApi && h) {
-            const auth = h instanceof Headers ? h.get('Authorization') : (h.Authorization || h.authorization);
+          const reqHeaders = (typeof Request !== 'undefined' && resource instanceof Request) ? resource.headers : null;
+          const optHeaders = options?.headers || null;
+          if (isBackendApi && (optHeaders || reqHeaders)) {
+            const auth = readHeaderValue(optHeaders, 'Authorization') || readHeaderValue(reqHeaders, 'Authorization');
             if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
               const tk = auth.slice(7).trim();
               if (tk && tk.toLowerCase() !== 'dummy') {
@@ -166,16 +191,21 @@
                 }
               }
             }
-            const ws = h instanceof Headers ? h.get('ChatGPT-Account-Id') : (h['ChatGPT-Account-Id'] || h['chatgpt-account-id']);
+            const ws = (
+              readHeaderValue(optHeaders, 'ChatGPT-Account-Id') ||
+              readHeaderValue(reqHeaders, 'ChatGPT-Account-Id')
+            ).trim();
             if (ws) {
+              capturedWorkspaceTs = Date.now();
               if (ws !== capturedWorkspaceId) {
                 capturedWorkspaceId = ws;
-                scheduleScopeSwitchCheck(400);
+                scheduleScopeSwitchCheck(250);
               }
-            } else if (/\/backend-api\/conversations?(?:\/|\?|$)/.test(urlStr) && !getCookie('_account')) {
+            } else if (/\/backend-api\/(?:conversations?(?:\/|\?|$)|gizmos\/snorlax\/sidebar)/.test(urlStr)) {
+              capturedWorkspaceTs = Date.now();
               if (capturedWorkspaceId !== 'personal') {
                 capturedWorkspaceId = 'personal';
-                scheduleScopeSwitchCheck(400);
+                scheduleScopeSwitchCheck(250);
               }
             }
           }
@@ -395,6 +425,11 @@
 
   function getRawWorkspaceId() {
     const cookieWs = getCookie('_account');
+    // 优先采用页面实时发出的 ChatGPT-Account-Id（比可能残留的 _account Cookie 更准确）；
+    // 若用户刚通过 Cookie 触发切换且尚未发出新 fetch，则使用最新的 _account Cookie。
+    if (capturedWorkspaceId && capturedWorkspaceTs >= cookieWorkspaceChangeTs) {
+      return capturedWorkspaceId;
+    }
     if (cookieWs) return cookieWs;
     if (capturedWorkspaceId) return capturedWorkspaceId;
     if (currentAccountInfo?.sessionStructure === 'workspace' && currentAccountInfo?.sessionAccountId) {
@@ -1083,6 +1118,25 @@
     return false;
   }
 
+  async function maybeReclaimFromSiblings(scope, conversationIds) {
+    if (!scope || !Array.isArray(conversationIds) || !conversationIds.length) return 0;
+    try {
+      const reply = await serverRequest('POST', '/reclaim-conversations', { conversationIds }, scope);
+      const moved = Number(reply?.moved || 0);
+      if (moved > 0) {
+        showHudCapsule(
+          'saved',
+          'VAULT // SEPARATED',
+          `已拆分 ${moved} 篇历史混存对话至 ${scope.workspaceLabel}`,
+          3600
+        );
+      }
+      return moved;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   // 修复 Date.parse 截断毫秒 vs Math.round(sec*1000) 四舍五入相差 1ms 导致约 50% 旧会话反复重拉的问题
   function needsBackup(item, disk) {
     if (!Object.hasOwn(disk, item.id)) return true;
@@ -1594,6 +1648,15 @@
           cachedTotalConvs = Object.keys(disk).length;
         }
       }
+      const missingBeforeReclaim = items.filter((it) => !Object.hasOwn(disk, it.id)).map((it) => it.id);
+      if (missingBeforeReclaim.length) {
+        const moved = await maybeReclaimFromSiblings(scope, missingBeforeReclaim);
+        if (moved > 0) {
+          disk = await readDiskStatus(scope);
+          cachedTotalConvs = Object.keys(disk).length;
+          setStatus(`[${scope.shortLabel}] 已从历史混存拆分 ${moved} 条至本空间，继续核对增量…`);
+        }
+      }
       await reconcileOldTasks(visibleIds, disk, scope);
       const oldTasks = oldTaskKeysByConversation(visibleIds, scope.scopeKey);
       const changed = items.filter((item) =>
@@ -1707,6 +1770,10 @@
         const migrated = await maybeClaimLegacy(scope, [id]);
         if (migrated) disk = await readDiskStatus(scope);
       }
+      if (!Object.hasOwn(disk, id)) {
+        const moved = await maybeReclaimFromSiblings(scope, [id]);
+        if (moved > 0) disk = await readDiskStatus(scope);
+      }
       cachedTotalConvs = Object.keys(disk).length;
       const entry = disk[id];
       const oldKeys = oldTaskKeysByConversation(new Set([id]), scope.scopeKey).get(id);
@@ -1782,6 +1849,14 @@
       if (legacyPendingFlag && items.length) {
         const migrated = await maybeClaimLegacy(scope, items.map((it) => it?.id).filter(Boolean));
         if (migrated) {
+          disk = await readDiskStatus(scope);
+          cachedTotalConvs = Object.keys(disk).length;
+        }
+      }
+      const missingRecent = items.filter((it) => it?.id && !Object.hasOwn(disk, it.id)).map((it) => it.id);
+      if (missingRecent.length) {
+        const moved = await maybeReclaimFromSiblings(scope, missingRecent);
+        if (moved > 0) {
           disk = await readDiskStatus(scope);
           cachedTotalConvs = Object.keys(disk).length;
         }
@@ -1863,12 +1938,14 @@
     const curCookie = getCookie('_account');
     if (curCookie !== lastObservedAccountCookie) {
       lastObservedAccountCookie = curCookie;
-      scheduleScopeSwitchCheck(300);
+      cookieWorkspaceChangeTs = Date.now();
+      capturedWorkspaceId = curCookie || 'personal';
+      scheduleScopeSwitchCheck(250);
     }
     if (location.href !== lastObservedHref) {
       lastObservedHref = location.href;
       lastSavedSig = '';
-      scheduleScopeSwitchCheck(500);
+      scheduleScopeSwitchCheck(400);
     }
   }
 
@@ -1924,7 +2001,7 @@
       const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
       const info = await serverRequest('GET', '/health', null, scope);
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.5.0 / 服务 v${info.version || '?'})\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.5.1 / 服务 v${info.version || '?'})\n\n` +
         `👤 当前账号：${scope.accountLabel}\n` +
         `🏢 当前空间：${scope.workspaceLabel}\n` +
         `📁 当前空间目录：\n${info.backupDir}\n\n` +

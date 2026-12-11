@@ -24,7 +24,7 @@ from threading import RLock
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
-SERVER_VERSION = "6.5.0"
+SERVER_VERSION = "6.5.1"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("CGPT_BACKUP_PORT", "18765"))
 BACKUP_DIR = Path(
@@ -1401,6 +1401,144 @@ def try_claim_legacy_root(space: SpacePaths, sample_ids: list[str]) -> dict:
         return {"migrated": True, "count": len(legacy_idx), "legacyPending": False, "relDir": space.rel_dir}
 
 
+def _collect_doc_asset_filenames(doc: dict, amap: dict) -> set[str]:
+    names: set[str] = set()
+    for msg in doc.get("messages") or []:
+        for asset in msg.get("assets") or []:
+            fname = asset.get("filename") or ""
+            key = asset.get("keyId") or ""
+            if fname and not fname.startswith("__ASSET__"):
+                names.add(Path(fname).name)
+            elif key and key in amap:
+                names.add(amap[key])
+        text = msg.get("content") or ""
+        for m in re.finditer(r"\.\./assets/([^\s)\"'>]+)", text):
+            names.add(Path(m.group(1)).name)
+        for m in re.finditer(r"__ASSET__([a-z0-9]+)__", text):
+            if m.group(1) in amap:
+                names.add(amap[m.group(1)])
+    return names
+
+
+def reclaim_conversations_from_sibling_spaces(dst_space: SpacePaths, conversation_ids: list[str]) -> dict:
+    """
+    将同一账号下历史混存于其他空间（例如升级前混入单目录的旧备份）的指定会话及其附件，
+    无损拆分迁移到它们真正所属的目标空间，避免重复下载。
+    """
+    if dst_space.is_legacy or not conversation_ids:
+        return {"moved": 0, "assetsMoved": 0}
+    wanted_all = {str(cid).strip() for cid in conversation_ids if cid}
+    if not wanted_all:
+        return {"moved": 0, "assetsMoved": 0}
+
+    with CONVERSATION_WRITE_LOCK:
+        registry = load_spaces_registry()
+        dst_idx = load_index(dst_space) if dst_space.index_json.exists() else {}
+        needed = wanted_all - set(dst_idx.keys())
+        if not needed:
+            return {"moved": 0, "assetsMoved": 0}
+
+        total_moved = 0
+        total_assets_moved = 0
+        dst_dirty = False
+
+        for sc_key, meta in list(registry.items()):
+            if sc_key == dst_space.scope_key:
+                continue
+            if str(meta.get("accountId") or "").lower() != dst_space.account_id.lower():
+                continue
+            rel_dir = str(meta.get("relDir") or "").strip()
+            if not rel_dir:
+                continue
+            src_root = BACKUP_DIR / rel_dir
+            if not _is_within_backup_dir(src_root) or not src_root.is_dir():
+                continue
+            src_space = SpacePaths(
+                root=src_root,
+                rel_dir=rel_dir,
+                scope_key=sc_key,
+                account_id=str(meta.get("accountId") or dst_space.account_id),
+                account_label=str(meta.get("accountLabel") or dst_space.account_label),
+                workspace_id=str(meta.get("workspaceId") or ""),
+                workspace_label=str(meta.get("workspaceLabel") or ""),
+                is_legacy=False,
+            )
+            src_idx = load_index(src_space)
+            hit_ids = [cid for cid in list(needed) if cid in src_idx]
+            if not hit_ids:
+                continue
+
+            ensure_space_dirs(dst_space)
+            src_amap = get_asset_map(src_space)
+            moved_assets: set[str] = set()
+
+            for cid in hit_ids:
+                entry = src_idx.pop(cid)
+                base = str(entry.get("baseName") or "")
+                if base and Path(base).name == base:
+                    src_json = src_space.json_dir / f"{base}.json"
+                    if src_json.is_file():
+                        try:
+                            doc = json.loads(src_json.read_text(encoding="utf-8"))
+                            moved_assets.update(_collect_doc_asset_filenames(doc, src_amap))
+                        except Exception:
+                            pass
+                    for src_sub, dst_sub, ext in (
+                        (src_space.json_dir, dst_space.json_dir, ".json"),
+                        (src_space.html_dir, dst_space.html_dir, ".html"),
+                        (src_space.md_dir, dst_space.md_dir, ".md"),
+                    ):
+                        sfile = src_sub / f"{base}{ext}"
+                        dfile = dst_sub / f"{base}{ext}"
+                        if sfile.is_file():
+                            if dfile.exists():
+                                sfile.unlink(missing_ok=True)
+                            else:
+                                shutil.move(str(sfile), str(dfile))
+                dst_idx[cid] = entry
+                needed.discard(cid)
+                total_moved += 1
+                dst_dirty = True
+
+            # 计算源空间剩余对话仍引用的附件，避免误删共享附件
+            if moved_assets and src_space.assets_dir.is_dir():
+                still_used: set[str] = set()
+                for rem_entry in src_idx.values():
+                    rbase = str(rem_entry.get("baseName") or "")
+                    rjson = src_space.json_dir / f"{rbase}.json"
+                    if rbase and rjson.is_file():
+                        try:
+                            rdoc = json.loads(rjson.read_text(encoding="utf-8"))
+                            still_used.update(_collect_doc_asset_filenames(rdoc, src_amap))
+                        except Exception:
+                            pass
+                for fname in moved_assets:
+                    s_asset = src_space.assets_dir / fname
+                    d_asset = dst_space.assets_dir / fname
+                    if not s_asset.is_file():
+                        continue
+                    if not d_asset.exists():
+                        if fname in still_used:
+                            shutil.copy2(str(s_asset), str(d_asset))
+                        else:
+                            shutil.move(str(s_asset), str(d_asset))
+                        total_assets_moved += 1
+                    elif fname not in still_used:
+                        s_asset.unlink(missing_ok=True)
+
+            save_index(src_space, src_idx)
+            _persist_space_metadata(src_space, src_idx)
+            rebuild_space_index_html(src_space, src_idx)
+
+        if dst_dirty:
+            save_index(dst_space, dst_idx)
+            _persist_space_metadata(dst_space, dst_idx)
+            rebuild_space_index_html(dst_space, dst_idx)
+            rebuild_root_portal_html()
+
+        return {"moved": total_moved, "assetsMoved": total_assets_moved, "relDir": dst_space.rel_dir}
+
+
 def resolve_message_assets(messages, amap):
     changed = False
     for message in messages:
@@ -1783,6 +1921,16 @@ class BackupHandler(BaseHTTPRequestHandler):
                 return
             space = resolve_space(scope_dict, create=False)
             result = try_claim_legacy_root(space, [str(x) for x in sample_ids if x])
+            self._send_json(200, {"ok": True, **result})
+            return
+
+        if route == "/reclaim-conversations":
+            cids = body.get("conversationIds")
+            if not isinstance(cids, list):
+                self._send_json(400, {"ok": False, "error": "Invalid conversationIds"})
+                return
+            space = resolve_space(scope_dict, create=False)
+            result = reclaim_conversations_from_sibling_spaces(space, [str(x) for x in cids if x])
             self._send_json(200, {"ok": True, **result})
             return
 
