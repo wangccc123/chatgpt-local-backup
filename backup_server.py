@@ -6,20 +6,25 @@ ChatGPT 本地实时备份接收服务（仅监听 127.0.0.1，完全本地离�
 - 将 ChatGPT 卡片组件 (<box>/<row>/<badge> 等) 与 Markdown 渲染为仿 ChatGPT 左右对话的高颜值离线网页
 """
 
+from __future__ import annotations
+
 import base64
 import html
 import io
 import json
 import os
 import re
+import shutil
 import zipfile
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import RLock
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
+SERVER_VERSION = "6.5.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("CGPT_BACKUP_PORT", "18765"))
 BACKUP_DIR = Path(
@@ -29,45 +34,325 @@ BACKUP_DIR = Path(
     )
 ).expanduser()
 
-HTML_DIR = BACKUP_DIR / "html"
-MD_DIR = BACKUP_DIR / "markdown"
-JSON_DIR = BACKUP_DIR / "json"
-ASSETS_DIR = BACKUP_DIR / "assets"
-INDEX_JSON = BACKUP_DIR / ".index.json"
-INDEX_HTML = BACKUP_DIR / "index.html"
-CONVERSATION_WRITE_LOCK = Lock()
+LEGACY_HTML_DIR = BACKUP_DIR / "html"
+LEGACY_MD_DIR = BACKUP_DIR / "markdown"
+LEGACY_JSON_DIR = BACKUP_DIR / "json"
+LEGACY_ASSETS_DIR = BACKUP_DIR / "assets"
+LEGACY_INDEX_JSON = BACKUP_DIR / ".index.json"
+LEGACY_INDEX_HTML = BACKUP_DIR / "legacy-index.html"
+ROOT_INDEX_HTML = BACKUP_DIR / "index.html"
+SPACES_JSON = BACKUP_DIR / ".spaces.json"
+RESERVED_ROOT_NAMES = {
+    "html",
+    "markdown",
+    "json",
+    "assets",
+    "index.html",
+    "legacy-index.html",
+    ".",
+    "..",
+}
+CONVERSATION_WRITE_LOCK = RLock()
 
 
-def ensure_dirs() -> None:
-    for d in (BACKUP_DIR, HTML_DIR, MD_DIR, JSON_DIR, ASSETS_DIR):
-        d.mkdir(parents=True, exist_ok=True)
-
-
-def load_index() -> dict:
-    try:
-        return json.loads(INDEX_JSON.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-
-
-def save_index(index: dict) -> None:
-    temp = INDEX_JSON.with_suffix(".json.tmp")
-    temp.write_text(
-        json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    temp.replace(INDEX_JSON)
+class SpacePaths:
+    def __init__(
+        self,
+        root: Path,
+        rel_dir: str,
+        scope_key: str,
+        account_id: str,
+        account_label: str,
+        workspace_id: str,
+        workspace_label: str,
+        is_legacy: bool = False,
+    ) -> None:
+        self.root = root
+        self.rel_dir = rel_dir
+        self.scope_key = scope_key
+        self.account_id = account_id
+        self.account_label = account_label
+        self.workspace_id = workspace_id
+        self.workspace_label = workspace_label
+        self.is_legacy = is_legacy
+        self.html_dir = root / "html"
+        self.md_dir = root / "markdown"
+        self.json_dir = root / "json"
+        self.assets_dir = root / "assets"
+        self.index_json = root / ".index.json"
+        self.scope_json = root / ".scope.json"
+        self.index_html = root / "index.html"
 
 
 def sanitize_filename(name: str, max_len: int = 60) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (name or "Untitled")).strip()
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", (name or "Untitled")).strip()
     return (cleaned or "Untitled")[:max_len]
 
 
-def get_asset_map() -> dict:
-    """扫描 assets 目录，构建 keyId -> filename 映射，用于跨页面去重和两阶段回填。"""
+def sanitize_dirname(name: str, fallback: str = "default", max_len: int = 64) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\x00]+', "_", str(name or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
+    if not cleaned or cleaned.lower() in RESERVED_ROOT_NAMES:
+        cleaned = fallback
+    return cleaned[:max_len].strip(" ._") or fallback
+
+
+def _is_within_backup_dir(path: Path) -> bool:
+    try:
+        base = str(BACKUP_DIR.resolve())
+        target = str(path.resolve())
+        return os.path.commonpath([base, target]) == base
+    except ValueError:
+        return False
+
+
+def has_legacy_root() -> bool:
+    if LEGACY_INDEX_JSON.exists():
+        return True
+    if LEGACY_JSON_DIR.is_dir() and any(LEGACY_JSON_DIR.glob("*.json")):
+        return True
+    return False
+
+
+def legacy_space() -> SpacePaths:
+    return SpacePaths(
+        root=BACKUP_DIR,
+        rel_dir="",
+        scope_key="__legacy__",
+        account_id="legacy",
+        account_label="历史旧版备份",
+        workspace_id="legacy",
+        workspace_label="默认空间",
+        is_legacy=True,
+    )
+
+
+def ensure_space_dirs(space: SpacePaths) -> None:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (space.root, space.html_dir, space.md_dir, space.json_dir, space.assets_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def load_spaces_registry() -> dict:
+    try:
+        data = json.loads(SPACES_JSON.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return discover_spaces_on_disk()
+
+
+def discover_spaces_on_disk() -> dict:
+    """当 .spaces.json 不存在时，自动扫描 backups/<账号>/<空间>/ 还原注册表。"""
+    registry = {}
+    if not BACKUP_DIR.exists():
+        return registry
+    for acc_dir in sorted(BACKUP_DIR.iterdir()):
+        if not acc_dir.is_dir() or acc_dir.name.startswith(".") or acc_dir.name.lower() in RESERVED_ROOT_NAMES:
+            continue
+        for ws_dir in sorted(acc_dir.iterdir()):
+            if not ws_dir.is_dir() or ws_dir.name.startswith("."):
+                continue
+            if not ((ws_dir / ".index.json").exists() or (ws_dir / ".scope.json").exists() or (ws_dir / "json").is_dir()):
+                continue
+            meta = {}
+            try:
+                meta = json.loads((ws_dir / ".scope.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            account_id = str(meta.get("accountId") or acc_dir.name)
+            account_label = str(meta.get("accountLabel") or account_id)
+            workspace_id = str(meta.get("workspaceId") or ws_dir.name)
+            workspace_label = str(meta.get("workspaceLabel") or ("个人空间" if workspace_id == "personal" else ws_dir.name))
+            scope_key = str(meta.get("scopeKey") or f"{account_id}::{workspace_id}")
+            rel_dir = f"{acc_dir.name}/{ws_dir.name}"
+            idx = load_index_at(ws_dir / ".index.json")
+            assets_dir = ws_dir / "assets"
+            asset_cnt = sum(1 for p in assets_dir.iterdir() if p.is_file()) if assets_dir.is_dir() else 0
+            registry[scope_key] = {
+                "scopeKey": scope_key,
+                "relDir": rel_dir,
+                "accountId": account_id,
+                "accountLabel": account_label,
+                "workspaceId": workspace_id,
+                "workspaceLabel": workspace_label,
+                "conversations": len(idx),
+                "assets": asset_cnt,
+                "updatedAt": meta.get("updatedAt") or datetime.now().isoformat(timespec="seconds"),
+            }
+    return registry
+
+
+def save_spaces_registry(registry: dict) -> None:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    temp = SPACES_JSON.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(SPACES_JSON)
+
+
+def _is_generic_ws_label(label: str, workspace_id: str) -> bool:
+    if not label:
+        return True
+    low = label.strip().lower()
+    ws_low = workspace_id.strip().lower()
+    return low in (ws_low, "workspace", "personal", "default") or low.startswith(("workspace_", "空间_"))
+
+
+def _compute_workspace_dirname(workspace_id: str, workspace_label: str) -> str:
+    if workspace_id == "personal":
+        return "personal"
+    short_id = sanitize_dirname(workspace_id, "ws", max_len=16)[:8]
+    if not _is_generic_ws_label(workspace_label, workspace_id):
+        pretty = sanitize_dirname(workspace_label, "workspace", max_len=36)
+        if pretty.lower().endswith("_" + short_id.lower()):
+            return pretty
+        return f"{pretty}_{short_id}"
+    return f"workspace_{short_id}"
+
+
+def _persist_space_metadata(space: SpacePaths, index: dict | None = None) -> None:
+    if space.is_legacy:
+        return
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    scope_meta = {
+        "scopeKey": space.scope_key,
+        "relDir": space.rel_dir,
+        "accountId": space.account_id,
+        "accountLabel": space.account_label,
+        "workspaceId": space.workspace_id,
+        "workspaceLabel": space.workspace_label,
+        "updatedAt": now_iso,
+    }
+    temp = space.scope_json.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(scope_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(space.scope_json)
+
+    registry = load_spaces_registry()
+    idx = index if index is not None else load_index(space)
+    asset_cnt = sum(1 for p in space.assets_dir.iterdir() if p.is_file()) if space.assets_dir.is_dir() else 0
+    registry[space.scope_key] = {
+        **scope_meta,
+        "conversations": len(idx),
+        "assets": asset_cnt,
+    }
+    save_spaces_registry(registry)
+
+
+def resolve_space(scope: dict | None, create: bool = False) -> SpacePaths:
+    """将客户端传入的 account/workspace 解析为安全的本地目录，并保持历史目录名稳定。"""
+    scope = scope or {}
+    raw_acc = str(scope.get("account") or scope.get("accountId") or "").strip()
+    raw_acc_label = str(scope.get("accountLabel") or "").strip()
+    raw_ws = str(scope.get("workspace") or scope.get("workspaceId") or "").strip()
+    raw_ws_label = str(scope.get("workspaceLabel") or "").strip()
+
+    # 兼容旧版油猴脚本（未传任何 scope 参数）
+    if not raw_acc and not raw_ws:
+        if has_legacy_root():
+            sp = legacy_space()
+            if create:
+                ensure_space_dirs(sp)
+            return sp
+        raw_acc = "default"
+        raw_ws = "personal"
+
+    account_id = (raw_acc or "default").lower() if "@" in raw_acc else (raw_acc or "default")
+    account_label = raw_acc_label or account_id
+    workspace_id = "personal" if (not raw_ws or raw_ws.lower() == "personal") else raw_ws
+    workspace_label = raw_ws_label or ("个人空间" if workspace_id == "personal" else f"空间_{workspace_id[:8]}")
+    scope_key = f"{account_id}::{workspace_id}"
+
+    with CONVERSATION_WRITE_LOCK:
+        registry = load_spaces_registry()
+        existing = registry.get(scope_key)
+        acc_dir_name = sanitize_dirname(account_id, "default_account", max_len=64)
+        ws_dir_name = _compute_workspace_dirname(workspace_id, workspace_label)
+        rel_dir = f"{acc_dir_name}/{ws_dir_name}"
+
+        if existing and existing.get("relDir"):
+            prev_rel = str(existing["relDir"])
+            prev_root = BACKUP_DIR / prev_rel
+            if _is_within_backup_dir(prev_root) and prev_root.exists():
+                # 若旧目录是临时 workspace_<id> 且现在拿到了人类可读的空间名，则平滑升级目录名
+                prev_ws_name = prev_root.name
+                new_root = BACKUP_DIR / rel_dir
+                if (
+                    workspace_id != "personal"
+                    and prev_ws_name.startswith("workspace_")
+                    and not ws_dir_name.startswith("workspace_")
+                    and prev_rel != rel_dir
+                    and _is_within_backup_dir(new_root)
+                    and not new_root.exists()
+                ):
+                    new_root.parent.mkdir(parents=True, exist_ok=True)
+                    prev_root.rename(new_root)
+                    existing["relDir"] = rel_dir
+                    existing["workspaceLabel"] = workspace_label
+                    existing["accountLabel"] = account_label
+                    save_spaces_registry(registry)
+                else:
+                    rel_dir = prev_rel
+                    if _is_generic_ws_label(workspace_label, workspace_id) and existing.get("workspaceLabel"):
+                        workspace_label = str(existing["workspaceLabel"])
+                    if not raw_acc_label and existing.get("accountLabel"):
+                        account_label = str(existing["accountLabel"])
+
+        target_root = BACKUP_DIR / rel_dir
+        if not _is_within_backup_dir(target_root):
+            rel_dir = "default_account/personal"
+            target_root = BACKUP_DIR / rel_dir
+
+        sp = SpacePaths(
+            root=target_root,
+            rel_dir=rel_dir,
+            scope_key=scope_key,
+            account_id=account_id,
+            account_label=account_label,
+            workspace_id=workspace_id,
+            workspace_label=workspace_label,
+            is_legacy=False,
+        )
+        if create:
+            ensure_space_dirs(sp)
+            _persist_space_metadata(sp)
+        elif sp.root.exists() and existing:
+            # 目录已存在且拿到了更清晰的标签，顺手更新展示名
+            if (
+                existing.get("workspaceLabel") != workspace_label
+                or existing.get("accountLabel") != account_label
+            ):
+                _persist_space_metadata(sp)
+                rebuild_space_index_html(sp, load_index(sp))
+                rebuild_root_portal_html()
+        return sp
+
+
+def load_index_at(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def load_index(space: SpacePaths) -> dict:
+    return load_index_at(space.index_json)
+
+
+def save_index(space: SpacePaths, index: dict) -> None:
+    ensure_space_dirs(space)
+    temp = space.index_json.with_suffix(".json.tmp")
+    temp.write_text(
+        json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    temp.replace(space.index_json)
+
+
+def get_asset_map(space: SpacePaths) -> dict:
+    """扫描空间 assets 目录，构建 keyId -> filename 映射，用于跨页面去重和两阶段回填。"""
     amap = {}
-    if ASSETS_DIR.exists():
-        for p in ASSETS_DIR.iterdir():
+    if space.assets_dir.exists():
+        for p in space.assets_dir.iterdir():
             if p.is_file():
                 m = re.search(r"_([a-z0-9]+)\.[a-zA-Z0-9]+$", p.name)
                 if m:
@@ -829,7 +1114,7 @@ def render_chatgpt_html(conv: dict, messages: list) -> str:
 </html>"""
 
 
-def rebuild_index_html(index: dict) -> None:
+def rebuild_space_index_html(space: SpacePaths, index: dict, target_html: Path | None = None) -> None:
     items = sorted(
         index.values(),
         key=lambda x: x.get("updatedAt") or "",
@@ -855,15 +1140,42 @@ def rebuild_index_html(index: dict) -> None:
             f"</tr>"
         )
 
-    asset_count = sum(1 for p in ASSETS_DIR.iterdir() if p.is_file())
+    asset_count = sum(1 for p in space.assets_dir.iterdir() if p.is_file()) if space.assets_dir.is_dir() else 0
+    ws_icon = "🏠" if space.workspace_id == "personal" else "🏢"
+    scope_bar = ""
+    if not space.is_legacy:
+        scope_bar = (
+            f'<div class="scope-bar">'
+            f'<a class="portal-link" href="../../index.html">← 全部账号与空间</a>'
+            f'<span class="scope-pill">👤 {html.escape(space.account_label)}</span>'
+            f'<span class="scope-pill ws">{ws_icon} {html.escape(space.workspace_label)}</span>'
+            f"</div>"
+        )
+    elif target_html == LEGACY_INDEX_HTML:
+        scope_bar = (
+            '<div class="scope-bar">'
+            '<a class="portal-link" href="index.html">← 全部账号与空间</a>'
+            '<span class="scope-pill">📦 历史旧版备份（打开原账号空间后自动迁移归位）</span>'
+            "</div>"
+        )
+    page_title = (
+        f"{html.escape(space.account_label)} · {html.escape(space.workspace_label)} - ChatGPT 本地备份库（共 {len(items)} 个对话）"
+        if not space.is_legacy
+        else f"ChatGPT 本地备份库（共 {len(items)} 个对话）"
+    )
     page = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>ChatGPT 本地备份库（共 {len(items)} 个对话）</title>
+<title>{page_title}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", sans-serif; background: #f9fafb; color: #0d0d0d; max-width: 980px; margin: 0 auto; padding: 32px 20px; }}
+  .scope-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }}
+  .portal-link {{ display: inline-flex; align-items: center; padding: 5px 11px; border-radius: 8px; border: 1px solid #e5e7eb; background: #fff; color: #374151; font-size: 13px; text-decoration: none; }}
+  .portal-link:hover {{ border-color: #10a37f; color: #10a37f; }}
+  .scope-pill {{ background: #eef2ff; color: #3730a3; padding: 4px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 500; }}
+  .scope-pill.ws {{ background: #ecfdf5; color: #047857; }}
   h1 {{ font-size: 22px; margin: 0 0 6px; }}
   .meta {{ color: #6b7280; font-size: 13px; margin-bottom: 18px; }}
   #search {{ width: 100%; box-sizing: border-box; padding: 11px 16px; font-size: 14.5px; border: 1px solid #e5e7eb; border-radius: 12px; margin-bottom: 18px; background: #fff; outline: none; }}
@@ -882,6 +1194,7 @@ def rebuild_index_html(index: dict) -> None:
 </style>
 </head>
 <body>
+  {scope_bar}
   <h1>✦ ChatGPT 本地离线备份库</h1>
   <div class="meta">已备份对话：<b>{len(items)}</b> 个 ｜ 已缓存图片/附件：<b>{asset_count}</b> 个 ｜ 最近更新：{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</div>
   <input id="search" type="text" placeholder="🔍 输入标题关键词搜索历史对话..." oninput="filterRows(this.value)" />
@@ -900,7 +1213,192 @@ def rebuild_index_html(index: dict) -> None:
 </body>
 </html>
 """
-    INDEX_HTML.write_text(page, encoding="utf-8")
+    dest = target_html or space.index_html
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temp = dest.with_suffix(".html.tmp")
+    temp.write_text(page, encoding="utf-8")
+    temp.replace(dest)
+
+
+def rebuild_root_portal_html() -> None:
+    """在 backups/index.html 生成多账号、多空间总览导航页。"""
+    registry = load_spaces_registry()
+    valid_spaces = []
+    for meta in registry.values():
+        rel_dir = str(meta.get("relDir") or "").strip()
+        if not rel_dir:
+            continue
+        sp_root = BACKUP_DIR / rel_dir
+        if not _is_within_backup_dir(sp_root) or not sp_root.is_dir():
+            continue
+        idx = load_index_at(sp_root / ".index.json")
+        assets_dir = sp_root / "assets"
+        asset_cnt = sum(1 for p in assets_dir.iterdir() if p.is_file()) if assets_dir.is_dir() else 0
+        valid_spaces.append({
+            **meta,
+            "conversations": len(idx),
+            "assets": asset_cnt,
+        })
+
+    legacy_exists = has_legacy_root()
+    if not valid_spaces:
+        if legacy_exists:
+            sp = legacy_space()
+            rebuild_space_index_html(sp, load_index(sp), target_html=ROOT_INDEX_HTML)
+        return
+
+    # 若仍有未归位的历史旧版根目录备份，保留独立入口 legacy-index.html，确保绝不丢失访问
+    legacy_section = ""
+    legacy_convs = 0
+    legacy_assets = 0
+    if legacy_exists:
+        lsp = legacy_space()
+        lidx = load_index(lsp)
+        legacy_convs = len(lidx)
+        legacy_assets = sum(1 for p in LEGACY_ASSETS_DIR.iterdir() if p.is_file()) if LEGACY_ASSETS_DIR.is_dir() else 0
+        rebuild_space_index_html(lsp, lidx, target_html=LEGACY_INDEX_HTML)
+        legacy_section = f"""
+  <section class="acc-group">
+    <div class="acc-head">📦 待归位的历史备份 <span class="acc-sub">（打开原账号/空间后自动迁移归入对应目录）</span></div>
+    <div class="cards">
+      <a class="card legacy" href="legacy-index.html">
+        <div class="card-top"><span class="ws-name">📂 原根目录备份</span><span class="badge">待迁移</span></div>
+        <div class="card-stats"><b>{legacy_convs}</b> 个对话 · <b>{legacy_assets}</b> 个附件</div>
+      </a>
+    </div>
+  </section>"""
+    elif LEGACY_INDEX_HTML.exists():
+        LEGACY_INDEX_HTML.unlink(missing_ok=True)
+
+    grouped: dict[str, list[dict]] = {}
+    for sp in valid_spaces:
+        acc_key = str(sp.get("accountLabel") or sp.get("accountId") or "default")
+        grouped.setdefault(acc_key, []).append(sp)
+
+    total_convs = sum(s["conversations"] for s in valid_spaces) + legacy_convs
+    total_assets = sum(s["assets"] for s in valid_spaces) + legacy_assets
+
+    sections = []
+    for acc_label in sorted(grouped.keys()):
+        spaces = sorted(
+            grouped[acc_label],
+            key=lambda s: (0 if s.get("workspaceId") == "personal" else 1, -(s.get("conversations") or 0), s.get("workspaceLabel") or ""),
+        )
+        cards = []
+        for s in spaces:
+            is_personal = s.get("workspaceId") == "personal"
+            icon = "🏠" if is_personal else "🏢"
+            ws_label = html.escape(str(s.get("workspaceLabel") or ("个人空间" if is_personal else "工作空间")))
+            rel_href = "/".join(quote(part) for part in str(s["relDir"]).split("/")) + "/index.html"
+            updated = html.escape(str(s.get("updatedAt") or "")[:19].replace("T", " "))
+            badge = "个人" if is_personal else "空间"
+            cards.append(
+                f'<a class="card" href="{rel_href}">'
+                f'  <div class="card-top"><span class="ws-name">{icon} {ws_label}</span><span class="badge">{badge}</span></div>'
+                f'  <div class="card-stats"><b>{s["conversations"]}</b> 个对话 · <b>{s["assets"]}</b> 个附件</div>'
+                f'  <div class="card-meta">目录：{html.escape(str(s["relDir"]))}<br/>更新：{updated}</div>'
+                f"</a>"
+            )
+        sections.append(
+            f'<section class="acc-group">'
+            f'  <div class="acc-head">👤 {html.escape(acc_label)} <span class="acc-sub">{len(spaces)} 个空间</span></div>'
+            f'  <div class="cards">{"".join(cards)}</div>'
+            f"</section>"
+        )
+
+    portal = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ChatGPT 多账号/多空间本地备份库（共 {total_convs} 个对话）</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", sans-serif; background: #f9fafb; color: #0d0d0d; max-width: 980px; margin: 0 auto; padding: 36px 20px; }}
+  h1 {{ font-size: 24px; margin: 0 0 8px; }}
+  .meta {{ color: #6b7280; font-size: 13.5px; margin-bottom: 26px; }}
+  .acc-group {{ margin-bottom: 28px; }}
+  .acc-head {{ font-size: 16px; font-weight: 600; color: #111827; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }}
+  .acc-sub {{ font-size: 12.5px; font-weight: 400; color: #6b7280; }}
+  .cards {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; }}
+  .card {{ display: block; text-decoration: none; color: inherit; background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 16px 18px; transition: border-color .18s, box-shadow .18s, transform .18s; }}
+  .card:hover {{ border-color: #10a37f; box-shadow: 0 6px 20px rgba(16, 163, 127, 0.1); transform: translateY(-1px); }}
+  .card.legacy {{ background: #fffbeb; border-color: #fde68a; }}
+  .card-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }}
+  .ws-name {{ font-size: 15px; font-weight: 600; color: #111827; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .badge {{ background: #ecfdf5; color: #047857; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; flex-shrink: 0; }}
+  .card.legacy .badge {{ background: #fef3c7; color: #92400e; }}
+  .card-stats {{ font-size: 14px; color: #374151; margin-bottom: 8px; }}
+  .card-meta {{ font-size: 12px; color: #6b7280; line-height: 1.5; word-break: break-all; }}
+</style>
+</head>
+<body>
+  <h1>✦ ChatGPT 多账号 / 多空间本地离线备份库</h1>
+  <div class="meta">共 <b>{len(grouped)}</b> 个账号 · <b>{len(valid_spaces)}</b> 个空间 · <b>{total_convs}</b> 个对话 · <b>{total_assets}</b> 个图片/附件 ｜ 更新时间：{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</div>
+  {''.join(sections)}
+  {legacy_section}
+</body>
+</html>
+"""
+    temp = ROOT_INDEX_HTML.with_suffix(".html.tmp")
+    temp.write_text(portal, encoding="utf-8")
+    temp.replace(ROOT_INDEX_HTML)
+
+
+def _merge_move_dir(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    if not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return
+    for item in list(src.iterdir()):
+        target = dst / item.name
+        if not target.exists():
+            shutil.move(str(item), str(target))
+        else:
+            item.unlink(missing_ok=True)
+    try:
+        src.rmdir()
+    except OSError:
+        pass
+
+
+def try_claim_legacy_root(space: SpacePaths, sample_ids: list[str]) -> dict:
+    """当旧版根目录 backups/ 存在历史对话，且当前账号/空间的会话 ID 命中其中任意一条时，自动平滑迁移至该空间子目录。"""
+    if space.is_legacy or not sample_ids:
+        return {"migrated": False, "count": 0, "legacyPending": has_legacy_root()}
+    with CONVERSATION_WRITE_LOCK:
+        if not has_legacy_root():
+            return {"migrated": False, "count": 0, "legacyPending": False}
+        legacy_idx = load_index_at(LEGACY_INDEX_JSON)
+        if not legacy_idx and LEGACY_JSON_DIR.is_dir():
+            for jf in LEGACY_JSON_DIR.glob("*.json"):
+                try:
+                    d = json.loads(jf.read_text(encoding="utf-8"))
+                    if d.get("id"):
+                        legacy_idx[d["id"]] = {"id": d["id"], "baseName": jf.stem}
+                except Exception:
+                    continue
+        matched = any(str(cid) in legacy_idx for cid in sample_ids if cid)
+        if not matched:
+            return {"migrated": False, "count": 0, "legacyPending": True}
+
+        space.root.mkdir(parents=True, exist_ok=True)
+        for sub_name in ("html", "markdown", "json", "assets"):
+            _merge_move_dir(BACKUP_DIR / sub_name, space.root / sub_name)
+        ensure_space_dirs(space)
+
+        current_idx = load_index(space)
+        merged = dict(legacy_idx)
+        merged.update(current_idx)
+        save_index(space, merged)
+        LEGACY_INDEX_JSON.unlink(missing_ok=True)
+        LEGACY_INDEX_HTML.unlink(missing_ok=True)
+
+        _persist_space_metadata(space, merged)
+        rebuild_space_index_html(space, merged)
+        rebuild_root_portal_html()
+        return {"migrated": True, "count": len(legacy_idx), "legacyPending": False, "relDir": space.rel_dir}
 
 
 def resolve_message_assets(messages, amap):
@@ -919,20 +1417,22 @@ def resolve_message_assets(messages, amap):
     return changed
 
 
-def write_exports(base, doc):
+def write_exports(space: SpacePaths, base, doc):
+    ensure_space_dirs(space)
     messages = doc["messages"]
     # JSON 最后提交，若视图写到一半中断，下一次回填可用原 JSON 重试。
     for path, data in (
-        (MD_DIR / f"{base}.md", render_markdown(doc, messages)),
-        (HTML_DIR / f"{base}.html", render_chatgpt_html(doc, messages)),
-        (JSON_DIR / f"{base}.json", json.dumps(doc, ensure_ascii=False, indent=2)),
+        (space.md_dir / f"{base}.md", render_markdown(doc, messages)),
+        (space.html_dir / f"{base}.html", render_chatgpt_html(doc, messages)),
+        (space.json_dir / f"{base}.json", json.dumps(doc, ensure_ascii=False, indent=2)),
     ):
         temp = path.with_suffix(path.suffix + ".tmp")
         temp.write_text(data, encoding="utf-8")
         temp.replace(path)
 
 
-def write_conversation_files(body: dict, index: dict, skip_identical=False):
+def write_conversation_files(space: SpacePaths, body: dict, index: dict, skip_identical=False):
+    ensure_space_dirs(space)
     cid = str(body.get("id") or "").strip()
     title = str(body.get("title") or "Untitled").strip()
     updated_at = str(body.get("updatedAt") or datetime.now().isoformat())
@@ -943,27 +1443,27 @@ def write_conversation_files(body: dict, index: dict, skip_identical=False):
     old_meta = index.get(cid)
     if old_meta and old_meta.get("baseName") and old_meta["baseName"] != base_name:
         old_base = old_meta["baseName"]
-        for folder, ext in ((HTML_DIR, ".html"), (MD_DIR, ".md"), (JSON_DIR, ".json")):
+        for folder, ext in ((space.html_dir, ".html"), (space.md_dir, ".md"), (space.json_dir, ".json")):
             old_file = folder / f"{old_base}{ext}"
             if old_file.exists():
                 old_file.unlink(missing_ok=True)
 
-    amap = get_asset_map()
+    amap = get_asset_map(space)
     raw_messages = body.get("messages") or []
     resolve_message_assets(raw_messages, amap)
     clean_messages = filter_messages(raw_messages)
 
-    conv_json = {k: v for k, v in body.items() if k not in ("markdown", "html")}
+    conv_json = {k: v for k, v in body.items() if k not in ("markdown", "html", "scope")}
     conv_json["messages"] = clean_messages
     conv_json["messageCount"] = len(clean_messages)
     if skip_identical and old_meta and old_meta.get("baseName") == base_name and all(
         (folder / (base_name + suffix)).is_file()
-        for folder, suffix in ((JSON_DIR, ".json"), (MD_DIR, ".md"), (HTML_DIR, ".html"))
+        for folder, suffix in ((space.json_dir, ".json"), (space.md_dir, ".md"), (space.html_dir, ".html"))
     ):
-        prior = json.loads((JSON_DIR / f"{base_name}.json").read_text(encoding="utf-8"))
+        prior = json.loads((space.json_dir / f"{base_name}.json").read_text(encoding="utf-8"))
         if prior == conv_json:
             return None
-    write_exports(base_name, conv_json)
+    write_exports(space, base_name, conv_json)
 
     index[cid] = {
         "id": cid,
@@ -1007,9 +1507,13 @@ def timestamp_us(value):
     return (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
 
 
-def commit_conversation(body, cid):
+def commit_conversation(space: SpacePaths, body, cid):
     with CONVERSATION_WRITE_LOCK:
-        index = load_index()
+        # 若该会话命中未迁移的历史根目录备份，先平滑归位再写入
+        if not space.is_legacy and has_legacy_root():
+            try_claim_legacy_root(space, [cid])
+        ensure_space_dirs(space)
+        index = load_index(space)
         existing = index.get(cid, {})
         stored = timestamp_us(existing.get("remoteUpdateTime"))
         incoming = timestamp_us(body.get("remoteUpdateTime"))
@@ -1021,28 +1525,30 @@ def commit_conversation(body, cid):
         if older or (concurrent and (incoming is None or stored is None or incoming <= stored)):
             return {"ok": True, "written": False}
 
-        base = write_conversation_files(body, index, skip_identical=True)
+        base = write_conversation_files(space, body, index, skip_identical=True)
         if base is None:
             return {"ok": True, "written": False, "unchanged": True, "writeRevision": existing.get("writeRevision")}
         index[cid]["writeRevision"] = uuid4().hex
-        save_index(index)
-        rebuild_index_html(index)
-        return {"ok": True, "written": True, "baseName": base, "writeRevision": index[cid]["writeRevision"]}
+        save_index(space, index)
+        _persist_space_metadata(space, index)
+        rebuild_space_index_html(space, index)
+        rebuild_root_portal_html()
+        return {"ok": True, "written": True, "baseName": base, "writeRevision": index[cid]["writeRevision"], "relDir": space.rel_dir}
 
 
-def local_attachment_operation(ids, requested=None):
+def local_attachment_operation(space: SpacePaths, ids, requested=None):
     references = {}
     completed = []
     rewritten = 0
     with CONVERSATION_WRITE_LOCK:
-        index = load_index()
-        amap = get_asset_map() if requested is None else {}
+        index = load_index(space)
+        amap = get_asset_map(space) if requested is None else {}
         for cid in index if ids is None else dict.fromkeys(ids):
             base = index.get(cid, {}).get("baseName")
             if not base or Path(base).name != base:
                 continue
             try:
-                doc = json.loads((JSON_DIR / f"{base}.json").read_text(encoding="utf-8"))
+                doc = json.loads((space.json_dir / f"{base}.json").read_text(encoding="utf-8"))
                 if doc.get("id") != cid:
                     continue
                 messages = doc["messages"]
@@ -1052,7 +1558,7 @@ def local_attachment_operation(ids, requested=None):
                     references[cid] = [k for k in requested[cid] if k in recorded]
                 else:
                     if resolve_message_assets(messages, amap):
-                        write_exports(base, doc)
+                        write_exports(space, base, doc)
                         rewritten += 1
                     completed.append(cid)
             except (OSError, ValueError, KeyError):
@@ -1060,21 +1566,23 @@ def local_attachment_operation(ids, requested=None):
     return {"ok": True, "completed": completed, "references": references, "rerendered": rewritten}
 
 
-def rerender_all_existing() -> int:
-    """将硬盘里已有的全部 JSON 对话用新版 ChatGPT 样式与过滤规则重新渲染一遍。"""
-    ensure_dirs()
-    index = load_index()
+def rerender_all_existing(space: SpacePaths) -> int:
+    """将指定空间硬盘里已有的全部 JSON 对话用新版 ChatGPT 样式与过滤规则重新渲染一遍。"""
+    ensure_space_dirs(space)
+    index = load_index(space)
     count = 0
-    for jf in sorted(JSON_DIR.glob("*.json")):
+    for jf in sorted(space.json_dir.glob("*.json")):
         try:
             data = json.loads(jf.read_text(encoding="utf-8"))
             if data.get("id"):
-                write_conversation_files(data, index)
+                write_conversation_files(space, data, index)
                 count += 1
         except Exception:
             continue
-    save_index(index)
-    rebuild_index_html(index)
+    save_index(space, index)
+    _persist_space_metadata(space, index)
+    rebuild_space_index_html(space, index)
+    rebuild_root_portal_html()
     return count
 
 
@@ -1082,7 +1590,28 @@ class BackupHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-CGPT-Account, X-CGPT-Account-Label, X-CGPT-Workspace, X-CGPT-Workspace-Label",
+        )
+
+    def _extract_scope(self, query: dict, body: dict | None = None) -> dict:
+        scope = {}
+        body_scope = body.get("scope") if isinstance(body, dict) and isinstance(body.get("scope"), dict) else {}
+        for key, header_name in (
+            ("account", "X-CGPT-Account"),
+            ("accountLabel", "X-CGPT-Account-Label"),
+            ("workspace", "X-CGPT-Workspace"),
+            ("workspaceLabel", "X-CGPT-Workspace-Label"),
+        ):
+            val = (
+                body_scope.get(key)
+                or (query.get(key, [""])[0] if query.get(key) else "")
+                or self.headers.get(header_name, "")
+            )
+            if val:
+                scope[key] = str(val).strip()
+        return scope
 
     def _send_json(self, code: int, payload: dict) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1099,24 +1628,55 @@ class BackupHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        ensure_dirs()
-        if self.path == "/health":
-            index = load_index()
-            assets = sum(1 for p in ASSETS_DIR.iterdir() if p.is_file())
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        parsed = urlsplit(self.path)
+        route = parsed.path
+        query = parse_qs(parsed.query)
+        scope_dict = self._extract_scope(query)
+
+        if route == "/health":
+            space = resolve_space(scope_dict, create=False)
+            index = load_index(space)
+            assets = sum(1 for p in space.assets_dir.iterdir() if p.is_file()) if space.assets_dir.is_dir() else 0
+            registry = load_spaces_registry()
+            total_convs = sum(int(s.get("conversations") or 0) for s in registry.values())
+            if has_legacy_root():
+                total_convs += len(load_index_at(LEGACY_INDEX_JSON))
             self._send_json(
                 200,
                 {
                     "ok": True,
-                    "backupDir": str(BACKUP_DIR),
-                    "version": "6.4.2",
+                    "backupDir": str(space.root),
+                    "rootBackupDir": str(BACKUP_DIR),
+                    "relDir": space.rel_dir,
+                    "account": space.account_label,
+                    "workspace": space.workspace_label,
+                    "version": SERVER_VERSION,
                     "conversations": len(index),
                     "assets": assets,
+                    "totalSpaces": len(registry),
+                    "totalConversations": max(total_convs, len(index)),
+                    "legacyPending": has_legacy_root(),
                 },
             )
             return
 
-        if self.path == "/status":
-            index = load_index()
+        if route == "/spaces":
+            registry = load_spaces_registry()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "rootBackupDir": str(BACKUP_DIR),
+                    "legacyPending": has_legacy_root(),
+                    "spaces": list(registry.values()),
+                },
+            )
+            return
+
+        if route == "/status":
+            space = resolve_space(scope_dict, create=False)
+            index = load_index(space)
             conv_status = {
                 cid: {
                     "remoteUpdateTime": meta.get("remoteUpdateTime"),
@@ -1125,11 +1685,15 @@ class BackupHandler(BaseHTTPRequestHandler):
                 }
                 for cid, meta in index.items()
             }
-            amap = get_asset_map()
+            amap = get_asset_map(space)
             self._send_json(
                 200,
                 {
                     "ok": True,
+                    "relDir": space.rel_dir,
+                    "account": space.account_label,
+                    "workspace": space.workspace_label,
+                    "legacyPending": has_legacy_root(),
                     "conversations": conv_status,
                     "assetFiles": list(amap.values()),
                     "assetMap": amap,
@@ -1137,7 +1701,7 @@ class BackupHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.path.split("?")[0] == "/chatgpt_backup.user.js":
+        if route == "/chatgpt_backup.user.js":
             base_dir = Path(__file__).resolve().parent
             script = base_dir / "chatgpt_backup.user.js"
             if not script.exists():
@@ -1152,25 +1716,35 @@ class BackupHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
-        if self.path == "/rerender":
-            n = local_attachment_operation(None)["rerendered"]
+        if route == "/rerender":
+            space = resolve_space(scope_dict, create=False)
+            n = local_attachment_operation(space, None)["rerendered"]
             self._send_json(200, {"ok": True, "rerendered": n})
             return
 
-        if self.path.startswith("/export-zip"):
+        if route == "/export-zip":
+            export_all = query.get("all", [""])[0] in ("1", "true") or not scope_dict
+            if export_all:
+                target_dir = BACKUP_DIR
+                zip_tag = "ALL"
+            else:
+                space = resolve_space(scope_dict, create=False)
+                target_dir = space.root if space.root.exists() else BACKUP_DIR
+                zip_tag = sanitize_filename(f"{space.account_id}_{space.workspace_label}", 48)
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for p in BACKUP_DIR.rglob("*"):
+                for p in target_dir.rglob("*"):
                     if p.is_file() and not p.name.startswith("."):
-                        zf.write(p, p.relative_to(BACKUP_DIR))
+                        zf.write(p, p.relative_to(target_dir))
             data = buf.getvalue()
             ts = datetime.now().strftime("%Y-%m-%d_%H-%M")
-            filename = f"ChatGPT_LocalBackup_{ts}.zip"
+            filename = f"ChatGPT_Backup_{zip_tag}_{ts}.zip"
             self.send_response(200)
             self._send_cors_headers()
             self.send_header("Content-Type", "application/zip")
             self.send_header(
-                "Content-Disposition", f'attachment; filename="{filename}"'
+                "Content-Disposition",
+                f'attachment; filename="ChatGPT_LocalBackup_{ts}.zip"; filename*=UTF-8\'\'{quote(filename)}',
             )
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -1180,7 +1754,11 @@ class BackupHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not Found"})
 
     def do_POST(self) -> None:
-        ensure_dirs()
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        parsed = urlsplit(self.path)
+        route = parsed.path
+        query = parse_qs(parsed.query)
+
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > 50 * 1024 * 1024:
             self._send_json(400, {"ok": False, "error": "Invalid body size"})
@@ -1195,41 +1773,58 @@ class BackupHandler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
             return
-        if self.path in ("/rerender", "/asset-references"):
-            requested = body.get("conversations") if self.path == "/asset-references" else None
-            ids = body.get("conversationIds") if self.path == "/rerender" else requested
-            valid = isinstance(ids, list if self.path == "/rerender" else dict) and all(isinstance(i, str) for i in ids)
+
+        scope_dict = self._extract_scope(query, body)
+
+        if route == "/claim-legacy":
+            sample_ids = body.get("sampleIds")
+            if not isinstance(sample_ids, list):
+                self._send_json(400, {"ok": False, "error": "Invalid sampleIds"})
+                return
+            space = resolve_space(scope_dict, create=False)
+            result = try_claim_legacy_root(space, [str(x) for x in sample_ids if x])
+            self._send_json(200, {"ok": True, **result})
+            return
+
+        if route in ("/rerender", "/asset-references"):
+            requested = body.get("conversations") if route == "/asset-references" else None
+            ids = body.get("conversationIds") if route == "/rerender" else requested
+            valid = isinstance(ids, list if route == "/rerender" else dict) and all(isinstance(i, str) for i in ids)
             if requested is not None:
                 valid = valid and all(isinstance(keys, list) and all(isinstance(k, str) for k in keys) for keys in requested.values())
             if not valid:
                 self._send_json(400, {"ok": False, "error": "Invalid conversation IDs"})
                 return
-            self._send_json(200, local_attachment_operation(ids, requested))
+            space = resolve_space(scope_dict, create=False)
+            self._send_json(200, local_attachment_operation(space, ids, requested))
             return
 
-        if self.path == "/asset":
+        if route == "/asset":
             filename = sanitize_filename(body.get("filename") or "", 120)
             b64 = body.get("base64") or ""
             if not filename or not b64:
                 self._send_json(400, {"ok": False, "error": "Missing filename/base64"})
                 return
-            target = ASSETS_DIR / filename
+            space = resolve_space(scope_dict, create=True)
+            target = space.assets_dir / filename
             if not target.exists():
                 try:
                     target.write_bytes(base64.b64decode(b64))
                 except Exception as e:
                     self._send_json(500, {"ok": False, "error": str(e)})
                     return
-            self._send_json(200, {"ok": True, "filename": filename})
+                with CONVERSATION_WRITE_LOCK:
+                    _persist_space_metadata(space)
+            self._send_json(200, {"ok": True, "filename": filename, "relDir": space.rel_dir})
             return
 
-        if self.path == "/conversation":
+        if route == "/conversation":
             cid = str(body.get("id") or "").strip()
             if not cid:
                 self._send_json(400, {"ok": False, "error": "Missing id"})
                 return
-
-            self._send_json(200, commit_conversation(body, cid))
+            space = resolve_space(scope_dict, create=True)
+            self._send_json(200, commit_conversation(space, body, cid))
             return
 
         self._send_json(404, {"ok": False, "error": "Not Found"})
@@ -1239,14 +1834,20 @@ class BackupHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    ensure_dirs()
-    if not INDEX_JSON.exists() and any(JSON_DIR.glob("*.json")):
-        rerender_all_existing()
-    elif not INDEX_HTML.exists():
-        rebuild_index_html(load_index())
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    registry = load_spaces_registry()
+    if registry:
+        save_spaces_registry(registry)
+        rebuild_root_portal_html()
+    elif has_legacy_root():
+        sp = legacy_space()
+        if not LEGACY_INDEX_JSON.exists() and any(LEGACY_JSON_DIR.glob("*.json")):
+            rerender_all_existing(sp)
+        elif not ROOT_INDEX_HTML.exists():
+            rebuild_space_index_html(sp, load_index(sp), target_html=ROOT_INDEX_HTML)
     server = ThreadingHTTPServer((HOST, PORT), BackupHandler)
-    print(f"[ChatGPT 本地备份服务] 已启动 -> http://{HOST}:{PORT}")
-    print(f"[ChatGPT 本地备份服务] 备份目录 -> {BACKUP_DIR}")
+    print(f"[ChatGPT 本地备份服务 v{SERVER_VERSION}] 已启动 -> http://{HOST}:{PORT}")
+    print(f"[ChatGPT 本地备份服务 v{SERVER_VERSION}] 备份根目录 -> {BACKUP_DIR}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

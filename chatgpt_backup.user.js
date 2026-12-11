@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.4.3
+// @version      6.5.0
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
-// @description  本地备份用户消息、最终答复和附件，过滤思考过程、工具参数和搜索引用标记，支持增量同步与附件续传。
+// @description  本地备份用户消息、最终答复和附件，支持多账号与多工作空间自动分目录隔离备份，增量同步与附件续传。
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @grant        GM_registerMenuCommand
@@ -38,6 +38,15 @@
 
   let capturedToken = null;
   let capturedWorkspaceId = null;
+
+  // 多账号 / 多空间运行时上下文
+  let currentAccountInfo = null; // { id, label, sub, fetchedAt, sessionAccountId, sessionStructure }
+  const workspaceNameCache = new Map(); // workspaceId -> { name, structure, planType }
+  let workspaceDirectoryLoadedFor = '';
+  let activeScopeKey = '';
+  let activeScope = null;
+  let legacyPendingFlag = true;
+  let scopeCheckTimer = null;
 
   let saveTimer = null;
   let recentRadarTimer = null;
@@ -116,26 +125,59 @@
     }, 1200);
   }
 
-  // ==================== 零侵入拦截页面真实鉴权头 & 捕获对话发送事件 ====================
+  function parseJwtPayload(token) {
+    try {
+      const part = String(token || '').split('.')[1];
+      if (!part) return null;
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(atob(b64));
+    } catch {
+      return null;
+    }
+  }
+
+  // ==================== 零侵入拦截页面真实鉴权头 & 捕获对话发送与空间切换事件 ====================
   (function interceptAuth() {
     try {
       const origFetch = pageWin.fetch;
       pageWin.fetch = async function (resource, options) {
         try {
           const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
+          const isBackendApi = /\/backend-api\//.test(urlStr);
           const method = (options?.method || resource?.method || 'GET').toUpperCase();
           if (method === 'POST' && /\/backend-api\/(?:f\/)?conversation(?:\?|$)/.test(urlStr)) {
             watchGenerationFinish();
           }
           const h = options?.headers;
-          if (h) {
+          if (isBackendApi && h) {
             const auth = h instanceof Headers ? h.get('Authorization') : (h.Authorization || h.authorization);
             if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
               const tk = auth.slice(7).trim();
-              if (tk && tk.toLowerCase() !== 'dummy') capturedToken = tk;
+              if (tk && tk.toLowerCase() !== 'dummy') {
+                if (tk !== capturedToken) {
+                  const prevSub = currentAccountInfo?.sub || parseJwtPayload(capturedToken)?.sub || '';
+                  const nextSub = parseJwtPayload(tk)?.sub || '';
+                  capturedToken = tk;
+                  if (prevSub && nextSub && prevSub !== nextSub) {
+                    currentAccountInfo = null;
+                    workspaceDirectoryLoadedFor = '';
+                    workspaceNameCache.clear();
+                  }
+                }
+              }
             }
             const ws = h instanceof Headers ? h.get('ChatGPT-Account-Id') : (h['ChatGPT-Account-Id'] || h['chatgpt-account-id']);
-            if (ws && ws !== 'personal') capturedWorkspaceId = ws;
+            if (ws) {
+              if (ws !== capturedWorkspaceId) {
+                capturedWorkspaceId = ws;
+                scheduleScopeSwitchCheck(400);
+              }
+            } else if (/\/backend-api\/conversations?(?:\/|\?|$)/.test(urlStr) && !getCookie('_account')) {
+              if (capturedWorkspaceId !== 'personal') {
+                capturedWorkspaceId = 'personal';
+                scheduleScopeSwitchCheck(400);
+              }
+            }
           }
         } catch (_) {}
         return origFetch.apply(this, arguments);
@@ -229,15 +271,44 @@
     });
   }
 
-  // ==================== 与本机 Python 服务通信 ====================
+  // ==================== 与本机 Python 服务通信（携带账号/空间 Scope） ====================
 
-  function serverRequest(method, path, jsonBody = null) {
+  function buildScopePayload(scope) {
+    if (!scope) return null;
+    return {
+      account: scope.account || '',
+      accountLabel: scope.accountLabel || '',
+      workspace: scope.workspace || 'personal',
+      workspaceLabel: scope.workspaceLabel || '',
+    };
+  }
+
+  function appendScopeQuery(path, scope) {
+    const sc = buildScopePayload(scope);
+    if (!sc || (!sc.account && !sc.workspace)) return path;
+    const sep = path.includes('?') ? '&' : '?';
+    const params = new URLSearchParams();
+    if (sc.account) params.set('account', sc.account);
+    if (sc.accountLabel) params.set('accountLabel', sc.accountLabel);
+    if (sc.workspace) params.set('workspace', sc.workspace);
+    if (sc.workspaceLabel) params.set('workspaceLabel', sc.workspaceLabel);
+    return path + sep + params.toString();
+  }
+
+  function serverRequest(method, path, jsonBody = null, scopeOverride = null) {
+    const scope = scopeOverride || activeScope;
+    const isGet = String(method || 'GET').toUpperCase() === 'GET';
+    const finalPath = isGet ? appendScopeQuery(path, scope) : path;
+    const finalBody = !isGet && jsonBody && typeof jsonBody === 'object'
+      ? { ...jsonBody, ...(buildScopePayload(scope) ? { scope: buildScopePayload(scope) } : {}) }
+      : jsonBody;
+
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method,
-        url: SERVER + path,
-        headers: jsonBody ? { 'Content-Type': 'application/json' } : {},
-        data: jsonBody ? JSON.stringify(jsonBody) : undefined,
+        url: SERVER + finalPath,
+        headers: finalBody ? { 'Content-Type': 'application/json' } : {},
+        data: finalBody ? JSON.stringify(finalBody) : undefined,
         timeout: path === '/rerender' ? 300000 : 20000,
         onload: (r) => {
           if (r.status >= 200 && r.status < 300) {
@@ -256,7 +327,7 @@
     });
   }
 
-  async function fetchAndSaveAssetToDisk(url, suggestedName = '', isImage = false, customKey = '', signal) {
+  async function fetchAndSaveAssetToDisk(url, suggestedName = '', isImage = false, customKey = '', signal, scope = null) {
     signal?.throwIfAborted();
     if (!url || url.startsWith('javascript:')) return null;
 
@@ -308,8 +379,8 @@
       const base64 = await blobToBase64(blob);
 
       signal?.throwIfAborted();
-      await serverRequest('POST', '/asset', { keyId, filename, base64 });
-      knownAssets.set(keyId, filename);
+      await serverRequest('POST', '/asset', { keyId, filename, base64 }, scope);
+      if (!scope || scope.scopeKey === activeScopeKey) knownAssets.set(keyId, filename);
       return { keyId, filename, isImage: finalIsImg };
     } catch (e) {
       signal?.throwIfAborted();
@@ -320,16 +391,162 @@
     }
   }
 
-  // ==================== 构造完整原生请求头 & 自适应限速控制 ====================
+  // ==================== 构造完整原生请求头、账号/空间识别 & 自适应限速控制 ====================
+
+  function getRawWorkspaceId() {
+    const cookieWs = getCookie('_account');
+    if (cookieWs) return cookieWs;
+    if (capturedWorkspaceId) return capturedWorkspaceId;
+    if (currentAccountInfo?.sessionStructure === 'workspace' && currentAccountInfo?.sessionAccountId) {
+      return currentAccountInfo.sessionAccountId;
+    }
+    return 'personal';
+  }
+
+  async function ensureAccountInfo(force = false) {
+    if (!force && currentAccountInfo && Date.now() - currentAccountInfo.fetchedAt < 10 * 60 * 1000) {
+      return currentAccountInfo;
+    }
+    try {
+      const res = await pageFetch('/api/auth/session?unstable_client=true', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) return currentAccountInfo;
+      const session = await res.json();
+      if (session?.accessToken) capturedToken = session.accessToken;
+      const jwt = parseJwtPayload(session?.accessToken || capturedToken);
+      const email = String(session?.user?.email || jwt?.['https://api.openai.com/profile']?.email || '').trim().toLowerCase();
+      const uid = String(session?.user?.id || '').trim();
+      const name = String(session?.user?.name || '').trim();
+      const sub = String(jwt?.sub || uid || email || '').trim();
+      const id = email || uid || 'default';
+      const label = email || name || uid || 'default';
+      if (currentAccountInfo && currentAccountInfo.id !== id) {
+        workspaceDirectoryLoadedFor = '';
+        workspaceNameCache.clear();
+      }
+      currentAccountInfo = {
+        id,
+        label,
+        sub,
+        fetchedAt: Date.now(),
+        sessionAccountId: String(session?.account?.id || '').trim(),
+        sessionStructure: String(session?.account?.structure || '').trim(),
+      };
+      return currentAccountInfo;
+    } catch {
+      return currentAccountInfo;
+    }
+  }
+
+  async function ensureWorkspaceDirectory(headers, accountId) {
+    if (!headers || !accountId) return;
+    if (workspaceDirectoryLoadedFor === accountId && workspaceNameCache.size > 0) return;
+    try {
+      const checkHeaders = { ...headers };
+      delete checkHeaders['ChatGPT-Account-Id'];
+      const r = await pageFetch('/backend-api/accounts/check/v4-2023-04-27', {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: checkHeaders,
+      });
+      if (!r.ok) return;
+      const data = await r.json();
+      const accounts = data?.accounts && typeof data.accounts === 'object' ? data.accounts : {};
+      for (const [k, entry] of Object.entries(accounts)) {
+        const acc = entry?.account || {};
+        const info = {
+          name: String(acc.name || '').trim(),
+          structure: String(acc.structure || '').trim(),
+          planType: String(acc.plan_type || '').trim(),
+        };
+        if (acc.account_id) workspaceNameCache.set(String(acc.account_id), info);
+        if (k && k !== 'default') workspaceNameCache.set(String(k), info);
+      }
+      workspaceDirectoryLoadedFor = accountId;
+    } catch (_) {}
+  }
+
+  function getAutoSyncKey(scope) {
+    return 'cgpt_last_autosync_ts::' + (scope?.scopeKey || 'default');
+  }
+
+  function scheduleScopeSwitchCheck(delayMs = 500) {
+    clearTimeout(scopeCheckTimer);
+    scopeCheckTimer = setTimeout(() => {
+      resolveCurrentScope(null, { triggerSyncOnSwitch: true }).catch(() => {});
+    }, delayMs);
+  }
+
+  async function resolveCurrentScope(headers = null, opts = {}) {
+    const acc = await ensureAccountInfo(false);
+    const accountId = acc?.id || 'default';
+    const accountLabel = acc?.label || accountId;
+
+    let apiHeaders = headers;
+    if (!apiHeaders && capturedToken) {
+      apiHeaders = {
+        Authorization: `Bearer ${capturedToken}`,
+        'X-Authorization': `Bearer ${capturedToken}`,
+      };
+    }
+    if (apiHeaders && accountId !== 'default') {
+      await ensureWorkspaceDirectory(apiHeaders, accountId);
+    }
+
+    const rawWsId = getRawWorkspaceId();
+    const wsMeta = workspaceNameCache.get(rawWsId);
+    const isPersonal =
+      !rawWsId ||
+      rawWsId === 'personal' ||
+      wsMeta?.structure === 'personal';
+
+    const workspaceId = isPersonal ? 'personal' : rawWsId;
+    const workspaceLabel = isPersonal
+      ? '个人空间'
+      : (wsMeta?.name || `空间_${workspaceId.slice(0, 8)}`);
+
+    const scopeKey = `${accountId}::${workspaceId}`;
+    const shortAcc = accountLabel.includes('@') ? accountLabel.split('@')[0] : accountLabel;
+    const scope = {
+      account: accountId,
+      accountLabel,
+      workspace: workspaceId,
+      workspaceLabel,
+      scopeKey,
+      shortLabel: `${shortAcc} / ${workspaceLabel}`,
+    };
+
+    const switched = Boolean(activeScopeKey && activeScopeKey !== scopeKey);
+    activeScopeKey = scopeKey;
+    activeScope = scope;
+
+    if (switched) {
+      knownAssets.clear();
+      pendingAssets.clear();
+      lastSavedSig = '';
+      cachedTotalConvs = null;
+      unchangedRetries = 0;
+      showHudCapsule('info', 'VAULT // SPACE', `已切换 · ${scope.shortLabel}`, 3200);
+      if (opts.triggerSyncOnSwitch !== false) {
+        scheduleSave(1500);
+        scheduleRecentRadar(2200);
+        const lastAutoTs = Number(localStorage.getItem(getAutoSyncKey(scope)) || '0');
+        if (Date.now() - lastAutoTs >= AUTO_SYNC_INTERVAL_MS) {
+          localStorage.setItem(getAutoSyncKey(scope), String(Date.now()));
+          setTimeout(() => syncAllToDisk(true, true), 3200);
+        }
+      }
+    }
+    return scope;
+  }
 
   async function buildApiHeaders() {
     let token = capturedToken;
-    if (!token) {
-      const res = await pageFetch('/api/auth/session?unstable_client=true', { credentials: 'include' });
-      if (!res.ok) throw new Error('无法获取登录状态，请确认已登录 ChatGPT');
-      const session = await res.json();
-      token = session?.accessToken;
-      if (token) capturedToken = token;
+    if (!token || !currentAccountInfo) {
+      await ensureAccountInfo(!token);
+      token = capturedToken;
     }
     if (!token) throw new Error('未获取到有效 Token，请刷新页面后重试');
 
@@ -342,36 +559,43 @@
     const deviceId = getOaiDeviceId();
     if (deviceId) headers['oai-device-id'] = deviceId;
 
-    const accountId = getCookie('_account') || capturedWorkspaceId;
-    if (accountId && accountId !== 'personal') {
-      headers['ChatGPT-Account-Id'] = accountId;
+    const rawWsId = getRawWorkspaceId();
+    if (rawWsId && rawWsId !== 'personal') {
+      headers['ChatGPT-Account-Id'] = rawWsId;
     }
     return headers;
   }
 
-  // 跨标签页同步锁
-  const LOCK_KEY = 'cgpt_bak_sync_lock';
+  // 跨标签页同步锁（按账号/空间隔离，多空间并行不互相阻塞）
   const TAB_ID = Math.random().toString(36).slice(2);
   let lockTimer = null;
-  function writeLock() {
-    try { localStorage.setItem(LOCK_KEY, JSON.stringify({ owner: TAB_ID, ts: Date.now() })); } catch {}
+  let heldLockKey = '';
+  function getLockKey(scope) {
+    return 'cgpt_bak_sync_lock::' + (scope?.scopeKey || activeScopeKey || 'default');
   }
-  function tryAcquireLock() {
+  function writeLock(key) {
+    try { localStorage.setItem(key, JSON.stringify({ owner: TAB_ID, ts: Date.now() })); } catch {}
+  }
+  function tryAcquireLock(scope) {
+    const key = getLockKey(scope);
     try {
-      const cur = JSON.parse(localStorage.getItem(LOCK_KEY) || 'null');
+      const cur = JSON.parse(localStorage.getItem(key) || 'null');
       if (cur && cur.owner !== TAB_ID && Date.now() - cur.ts < 90000) return false;
     } catch {}
-    writeLock();
-    lockTimer = setInterval(writeLock, 5000);
+    heldLockKey = key;
+    writeLock(key);
+    lockTimer = setInterval(() => writeLock(key), 5000);
     return true;
   }
   function releaseLock() {
     clearInterval(lockTimer);
     lockTimer = null;
+    if (!heldLockKey) return;
     try {
-      const cur = JSON.parse(localStorage.getItem(LOCK_KEY) || 'null');
-      if (cur && cur.owner === TAB_ID) localStorage.removeItem(LOCK_KEY);
+      const cur = JSON.parse(localStorage.getItem(heldLockKey) || 'null');
+      if (cur && cur.owner === TAB_ID) localStorage.removeItem(heldLockKey);
     } catch {}
+    heldLockKey = '';
   }
 
   async function waitForCooldown(onWaitMsg, signal) {
@@ -752,7 +976,7 @@
     };
   }
 
-  async function downloadQueuedAsset(a, headers, onWait, signal) {
+  async function downloadQueuedAsset(a, headers, onWait, signal, scope = null) {
     if (a.kind === 'sandbox') {
       const url = `/backend-api/conversation/${encodeURIComponent(a.convId)}/interpreter/download?message_id=${encodeURIComponent(a.messageId)}&sandbox_path=${encodeURIComponent(a.sandboxPath)}`;
       const r = await apiFetchWithRetry(url, headers, onWait, signal);
@@ -764,7 +988,8 @@
           a.suggestedName || d.file_name || 'sandbox_file',
           a.isImage,
           a.customKey,
-          signal
+          signal,
+          scope
         );
       }
       return null;
@@ -790,7 +1015,8 @@
         a.suggestedName || d.file_name || (a.isImage ? 'image.png' : 'file'),
         a.isImage,
         'file:' + a.fileId,
-        signal
+        signal,
+        scope
       );
     }
     return null;
@@ -826,14 +1052,35 @@
     return Number.isFinite(ms) ? ms : null;
   }
 
-  async function readDiskStatus() {
-    const status = await serverRequest('GET', '/status');
+  async function readDiskStatus(scope = null) {
+    const status = await serverRequest('GET', '/status', null, scope);
     if (!status?.conversations || typeof status.conversations !== 'object' || Array.isArray(status.conversations)) {
       throw new Error('本机服务未返回会话索引');
     }
-    knownAssets.clear();
-    for (const [id, filename] of Object.entries(status.assetMap || {})) knownAssets.set(id, filename);
+    legacyPendingFlag = Boolean(status.legacyPending);
+    if (!scope || scope.scopeKey === activeScopeKey) {
+      knownAssets.clear();
+      for (const [id, filename] of Object.entries(status.assetMap || {})) knownAssets.set(id, filename);
+    }
     return status.conversations;
+  }
+
+  async function maybeClaimLegacy(scope, sampleIds) {
+    if (!legacyPendingFlag || !scope || !Array.isArray(sampleIds) || !sampleIds.length) return false;
+    try {
+      const reply = await serverRequest('POST', '/claim-legacy', { sampleIds }, scope);
+      legacyPendingFlag = Boolean(reply?.legacyPending);
+      if (reply?.migrated) {
+        showHudCapsule(
+          'saved',
+          'VAULT // MIGRATED',
+          `已将 ${reply.count} 篇旧备份平滑归入 ${scope.workspaceLabel}`,
+          3600
+        );
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   // 修复 Date.parse 截断毫秒 vs Math.round(sec*1000) 四舍五入相差 1ms 导致约 50% 旧会话反复重拉的问题
@@ -850,21 +1097,23 @@
     return timeChanged || projectChanged;
   }
 
-  function pendingTasks(visibleIds) {
+  function pendingTasks(visibleIds, scopeKey = '') {
     const tasks = [];
     for (const key of GM_listValues()) {
       if (!key.startsWith(TASK_PREFIX)) continue;
       const id = key.slice(TASK_PREFIX.length).split('/')[0];
       if (!visibleIds.has(id)) continue;
       const task = GM_getValue(key, null);
-      if (task) tasks.push({ id, key, task });
+      if (!task) continue;
+      if (scopeKey && task.scopeKey && task.scopeKey !== scopeKey) continue;
+      tasks.push({ id, key, task });
     }
     return tasks;
   }
 
-  function oldTaskKeysByConversation(ids) {
+  function oldTaskKeysByConversation(ids, scopeKey = '') {
     const groups = new Map();
-    for (const { id, key, task } of pendingTasks(ids)) {
+    for (const { id, key, task } of pendingTasks(ids, scopeKey)) {
       if (task.contentRevision === CONTENT_REVISION) continue;
       if (!groups.has(id)) groups.set(id, []);
       groups.get(id).push(key);
@@ -872,7 +1121,7 @@
     return groups;
   }
 
-  async function saveDetail(item, headers, disk, onWait, signal, oldTaskKeys = []) {
+  async function saveDetail(item, headers, disk, onWait, signal, oldTaskKeys = [], scope = null) {
     const previous = GM_getValue(CHECKPOINT_PREFIX + item.id, null);
     const r = await apiFetchWithRetry('/backend-api/conversation/' + encodeURIComponent(item.id), headers, onWait, signal);
     if (!r.ok) throw new Error('会话详情 HTTP ' + r.status);
@@ -898,11 +1147,11 @@
       for (const task of queue.values()) {
         const key = TASK_PREFIX + item.id + '/' + task.keyId;
         priorTasks.set(key, GM_getValue(key, null));
-        GM_setValue(key, { ...task, contentRevision: CONTENT_REVISION, writeId });
+        GM_setValue(key, { ...task, contentRevision: CONTENT_REVISION, writeId, scopeKey: scope?.scopeKey || '' });
       }
       const reply = await serverRequest('POST', '/conversation', {
         ...parsed, expectedWriteRevision: entry?.writeRevision ?? null,
-      });
+      }, scope);
       if (reply.written === false && !reply.unchanged) {
         for (const [key, prior] of priorTasks) {
           if (GM_getValue(key, null)?.writeId !== writeId) continue;
@@ -921,13 +1170,13 @@
     });
   }
 
-  async function reconcileOldTasks(visibleIds, disk) {
-    const old = pendingTasks(visibleIds).filter(({ id, task }) =>
+  async function reconcileOldTasks(visibleIds, disk, scope = null) {
+    const old = pendingTasks(visibleIds, scope?.scopeKey || '').filter(({ id, task }) =>
       Object.hasOwn(disk, id) && task.contentRevision !== CONTENT_REVISION);
     if (!old.length) return;
     const requested = Object.create(null);
     for (const { id, task } of old) (requested[id] ??= []).push(task.keyId);
-    const reply = await serverRequest('POST', '/asset-references', { conversations: requested });
+    const reply = await serverRequest('POST', '/asset-references', { conversations: requested }, scope);
     for (const { id, key, task } of old) {
       const refs = reply.references?.[id];
       const current = GM_getValue(key, null);
@@ -937,8 +1186,9 @@
     }
   }
 
-  async function finishAssets(visibleIds, headers, setStatus, signal, attempted = new Set()) {
-    const jobs = pendingTasks(visibleIds).filter(({ key, task }) => task.contentRevision === CONTENT_REVISION && !attempted.has(key));
+  async function finishAssets(visibleIds, headers, setStatus, signal, attempted = new Set(), scope = null) {
+    const scopeKey = scope?.scopeKey || '';
+    const jobs = pendingTasks(visibleIds, scopeKey).filter(({ key, task }) => task.contentRevision === CONTENT_REVISION && !attempted.has(key));
     const ready = [];
     let renderError = '';
     for (const [i, { id, key, task }] of jobs.entries()) {
@@ -950,7 +1200,7 @@
           ready.push({ id, key });
         } else {
           const onWait = setStatus && ((s) => setStatus('文件接口冷却，' + s + ' 秒后继续'));
-          const saved = await downloadQueuedAsset(task, headers, onWait, signal);
+          const saved = await downloadQueuedAsset(task, headers, onWait, signal, scope);
           if (saved) ready.push({ id, key });
           if (signal && i + 1 < jobs.length) await pause(jitter(), signal);
         }
@@ -963,7 +1213,7 @@
       try {
         await serializeDiskUpdate(async () => {
           const ids = [...new Set(ready.map(({ id }) => id))];
-          const reply = await serverRequest('POST', '/rerender', { conversationIds: ids });
+          const reply = await serverRequest('POST', '/rerender', { conversationIds: ids }, scope);
           const acknowledged = new Set(reply.completed || []);
           for (const { id, key } of ready) if (acknowledged.has(id)) GM_deleteValue(key);
           if (ids.some((id) => !acknowledged.has(id))) throw new Error('部分会话仍待回填');
@@ -972,7 +1222,7 @@
         renderError = error.message;
       }
     }
-    return { pending: pendingTasks(visibleIds).length, renderError };
+    return { pending: pendingTasks(visibleIds, scopeKey).length, renderError };
   }
 
   async function collectAllConversationStubs(headers, setStatus, signal) {
@@ -1230,7 +1480,7 @@
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px;">
         <div style="display:flex;align-items:center;gap:7px;">
           <span id="cgpt-sync-orb" style="width:6px;height:6px;border-radius:50%;background:#22d3ee;box-shadow:0 0 8px #22d3ee;display:inline-block;"></span>
-          <span id="cgpt-sync-title" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:0.6px;">VAULT // QUANTUM SYNC v6.4</span>
+          <span id="cgpt-sync-title" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:0.6px;">VAULT // QUANTUM SYNC v6.5</span>
         </div>
       </div>
       <div id="cgpt-sync-text" style="color:#cbd5e1;font-size:11.5px;">正在连接本机备份核心...</div>
@@ -1296,8 +1546,18 @@
   }
 
   async function syncAllToDisk(includeUpdates = false, isAuto = false) {
-    if (isSyncing || !tryAcquireLock()) {
-      if (!isAuto) alert('已有同步任务在运行。');
+    let headers;
+    let scope;
+    try {
+      headers = await buildApiHeaders();
+      scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+    } catch (error) {
+      if (!isAuto) alert('同步异常：' + error.message);
+      return;
+    }
+
+    if (isSyncing || !tryAcquireLock(scope)) {
+      if (!isAuto) alert('当前空间已有同步任务在运行。');
       return;
     }
     isSyncing = true;
@@ -1317,38 +1577,43 @@
       if (!isAuto || forcePanel || toast) {
         show().update(message);
       } else {
-        showHudCapsule('info', 'VAULT // SCAN', '云端增量核对中...', 4000);
+        showHudCapsule('info', 'VAULT // SCAN', `${scope.workspaceLabel} 增量核对中...`, 4000);
       }
     };
     try {
-      setStatus('正在读取本机备份索引…');
-      const disk = await readDiskStatus();
+      setStatus(`正在读取 [${scope.shortLabel}] 本机索引…`);
+      let disk = await readDiskStatus(scope);
       cachedTotalConvs = Object.keys(disk).length;
-      setStatus('硬盘已有 ' + cachedTotalConvs + ' 条会话，正在核对当前空间目录');
-      const headers = await buildApiHeaders();
+      setStatus(`[${scope.shortLabel}] 硬盘已有 ${cachedTotalConvs} 条会话，正在核对云端目录`);
       const { items, issues } = await collectAllConversationStubs(headers, setStatus, signal);
       items.forEach((item) => visibleIds.add(item.id));
-      await reconcileOldTasks(visibleIds, disk);
-      const oldTasks = oldTaskKeysByConversation(visibleIds);
+      if (legacyPendingFlag && items.length) {
+        const migrated = await maybeClaimLegacy(scope, items.slice(0, 30).map((it) => it.id));
+        if (migrated) {
+          disk = await readDiskStatus(scope);
+          cachedTotalConvs = Object.keys(disk).length;
+        }
+      }
+      await reconcileOldTasks(visibleIds, disk, scope);
+      const oldTasks = oldTaskKeysByConversation(visibleIds, scope.scopeKey);
       const changed = items.filter((item) =>
         includeUpdates ? needsBackup(item, disk) : !Object.hasOwn(disk, item.id));
       skipped = items.length - changed.length;
-      const pendingBefore = pendingTasks(visibleIds).filter(({ task }) => task.contentRevision === CONTENT_REVISION).length;
+      const pendingBefore = pendingTasks(visibleIds, scope.scopeKey).filter(({ task }) => task.contentRevision === CONTENT_REVISION).length;
 
       // 自动增量模式下：如果云端没有任何新增/变更，也没有待补附件，仅用科幻微胶囊轻闪提示，不留弹窗！
       if (isAuto && changed.length === 0 && pendingBefore === 0 && !issues.length) {
-        showHudCapsule('saved', 'VAULT // IN SYNC', `云端已同步 · ${cachedTotalConvs} 篇`, 2600);
+        showHudCapsule('saved', 'VAULT // IN SYNC', `${scope.workspaceLabel} 已同步 · ${cachedTotalConvs} 篇`, 2600);
         return;
       }
 
       const attempted = new Set();
-      const resumed = await finishAssets(visibleIds, headers, (m) => setStatus(m, true), signal, attempted);
+      const resumed = await finishAssets(visibleIds, headers, (m) => setStatus(m, true), signal, attempted, scope);
       for (const [i, item] of changed.entries()) {
         signal.throwIfAborted();
-        setStatus('已跳过 ' + skipped + ' 条；待同步 ' + changed.length +
-          ' 条，正在写入第 ' + (i + 1) + ' 条\n' + item.title.slice(0, 30), true);
+        setStatus(`[${scope.workspaceLabel}] 已跳过 ${skipped} 条；待同步 ${changed.length} 条，正在写入第 ${i + 1} 条\n${item.title.slice(0, 30)}`, true);
         try {
-          const result = await saveDetail(item, headers, disk, (s) => setStatus('接口冷却，' + s + ' 秒后继续', true), signal, oldTasks.get(item.id));
+          const result = await saveDetail(item, headers, disk, (s) => setStatus('接口冷却，' + s + ' 秒后继续', true), signal, oldTasks.get(item.id), scope);
           if (result === 'written') synced++;
           else skipped++;
         } catch (error) {
@@ -1358,17 +1623,17 @@
         }
         if (i + 1 < changed.length) await pause(jitter(), signal);
       }
-      const completed = await finishAssets(visibleIds, headers, (m) => setStatus(m, true), signal, attempted);
+      const completed = await finishAssets(visibleIds, headers, (m) => setStatus(m, true), signal, attempted, scope);
       const pending = completed.pending;
       const renderError = completed.renderError || resumed.renderError;
       signal.throwIfAborted();
       const incomplete = issues.length || bodyFailures || pending || renderError;
       if (!items.length && !issues.length) {
-        if (!isAuto) show().done('扫描完成，当前空间没有历史对话。');
+        if (!isAuto) show().done(`扫描完成，[${scope.shortLabel}] 没有历史对话。`);
         return;
       }
       const rows = [
-        incomplete ? '同步未全部完成。' : '✅ 增量同步完成。',
+        incomplete ? `[${scope.shortLabel}] 同步未全部完成。` : `✅ [${scope.shortLabel}] 增量同步完成。`,
         '新增/更新 ' + synced + ' 条，已对齐 ' + skipped + ' 条' + (bodyFailures ? '，失败 ' + bodyFailures + ' 条' : '') + '。',
       ];
       if (pending) rows.push('待补附件 ' + pending + ' 项。');
@@ -1398,7 +1663,7 @@
   function buildPageSignature(id) {
     const nodes = Array.from(document.querySelectorAll('[data-message-author-role]'));
     if (nodes.length > 0) {
-      return JSON.stringify([id, document.title, nodes.map((n) => [
+      return JSON.stringify([activeScopeKey, id, document.title, nodes.map((n) => [
         n.getAttribute('data-message-id'),
         n.getAttribute('data-message-author-role'),
         (n.innerText || '').length,
@@ -1408,7 +1673,7 @@
     // 兜底：即使 ChatGPT 前端调整了 data-message-author-role 属性，也能通过主容器文本变化精准感知新回复
     const mainEl = document.querySelector('main') || document.body;
     const txt = mainEl ? (mainEl.innerText || '') : '';
-    return JSON.stringify([id, document.title, txt.length, txt.slice(-200)]);
+    return JSON.stringify([activeScopeKey, id, document.title, txt.length, txt.slice(-200)]);
   }
 
   async function saveCurrentConversationToDisk(force = false) {
@@ -1430,19 +1695,25 @@
     }
     consecutiveGenSkips = 0;
 
-    const signature = buildPageSignature(id);
-    if (!force && signature === lastSavedSig) return;
     savingCurrent = true;
     try {
-      const disk = await readDiskStatus();
+      const headers = await buildApiHeaders();
+      const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+      const signature = buildPageSignature(id);
+      if (!force && signature === lastSavedSig) return;
+
+      let disk = await readDiskStatus(scope);
+      if (legacyPendingFlag) {
+        const migrated = await maybeClaimLegacy(scope, [id]);
+        if (migrated) disk = await readDiskStatus(scope);
+      }
       cachedTotalConvs = Object.keys(disk).length;
       const entry = disk[id];
-      const headers = await buildApiHeaders();
-      const oldKeys = oldTaskKeysByConversation(new Set([id])).get(id);
+      const oldKeys = oldTaskKeysByConversation(new Set([id]), scope.scopeKey).get(id);
       if (!force) {
-        showHudCapsule('info', 'VAULT // SYNCING', '正在实时落盘...', 3500);
+        showHudCapsule('info', 'VAULT // SYNCING', `${scope.workspaceLabel} 实时落盘...`, 3500);
       }
-      const result = await saveDetail({ id }, headers, disk, undefined, undefined, oldKeys);
+      const result = await saveDetail({ id }, headers, disk, undefined, undefined, oldKeys, scope);
       if (result === 'stale') {
         if (force) alert('硬盘上已有较新或同时写入的备份，已保留该版本。');
         return;
@@ -1451,31 +1722,31 @@
         // 刚回答完但远端接口可能延迟 1~2 秒才提交新节点：不锁死签名，4 秒后自动复核一次
         if (!force && unchangedRetries < 2) {
           unchangedRetries++;
-          showHudCapsule('saved', 'VAULT // IN SYNC', `当前对话已对齐 · ${cachedTotalConvs} 篇`, 1800);
+          showHudCapsule('saved', 'VAULT // IN SYNC', `${scope.workspaceLabel} 已对齐 · ${cachedTotalConvs} 篇`, 1800);
           setTimeout(() => saveCurrentConversationToDisk(false), 4000);
         } else {
           unchangedRetries = 0;
           lastSavedSig = signature;
-          if (force) alert('当前对话已在硬盘上，内容相同。');
+          if (force) alert(`当前对话已在 [${scope.shortLabel}] 备份中，内容相同。`);
         }
         return;
       }
 
       unchangedRetries = 0;
       lastSavedSig = signature;
-      const { pending, renderError } = await finishAssets(new Set([id]), headers);
+      const { pending, renderError } = await finishAssets(new Set([id]), headers, undefined, undefined, new Set(), scope);
       if (result === 'written') {
-        const latestInfo = await serverRequest('GET', '/health').catch(() => null);
+        const latestInfo = await serverRequest('GET', '/health', null, scope).catch(() => null);
         const totalNow = latestInfo?.conversations ?? (entry == null ? (cachedTotalConvs || 0) + 1 : cachedTotalConvs);
         cachedTotalConvs = totalNow;
         const shortTitle = (document.title || '当前对话').replace(/\s*[-|]\s*ChatGPT\s*$/i, '').trim().slice(0, 14);
-        showHudCapsule('saved', 'VAULT // SAVED', `已落盘《${shortTitle || '新对话'}》· ${totalNow} 篇`, 2800);
+        showHudCapsule('saved', 'VAULT // SAVED', `[${scope.workspaceLabel}] 《${shortTitle || '新对话'}》· ${totalNow} 篇`, 2800);
       }
       if (force) {
         if (pending || renderError) {
-          alert('正文已写入。还有 ' + pending + ' 项附件待下载或回填。' + (renderError || '下次同步将重试。'));
+          alert(`正文已写入 [${scope.shortLabel}]。还有 ${pending} 项附件待下载或回填。${renderError || '下次同步将重试。'}`);
         } else {
-          alert('✅ 当前对话及附件已写入本地备份。');
+          alert(`✅ 当前对话及附件已写入 [${scope.shortLabel}] 本地备份。`);
         }
       }
     } catch (error) {
@@ -1496,9 +1767,10 @@
 
     radarRunning = true;
     try {
-      const disk = await readDiskStatus();
-      cachedTotalConvs = Object.keys(disk).length;
       const headers = await buildApiHeaders();
+      const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+      let disk = await readDiskStatus(scope);
+      cachedTotalConvs = Object.keys(disk).length;
       const r = await pageFetch('/backend-api/conversations?offset=0&limit=8&order=updated', {
         credentials: 'include',
         cache: 'no-store',
@@ -1507,30 +1779,37 @@
       if (!r.ok) return;
       const data = await r.json();
       const items = Array.isArray(data?.items) ? data.items : [];
+      if (legacyPendingFlag && items.length) {
+        const migrated = await maybeClaimLegacy(scope, items.map((it) => it?.id).filter(Boolean));
+        if (migrated) {
+          disk = await readDiskStatus(scope);
+          cachedTotalConvs = Object.keys(disk).length;
+        }
+      }
       const toSync = items.filter((it) => it?.id && (!Object.hasOwn(disk, it.id) || needsBackup(it, disk)));
       if (!toSync.length) return;
 
-      showHudCapsule('info', 'VAULT // SYNCING', `发现 ${toSync.length} 条新变动，正在落盘...`, 5000);
+      showHudCapsule('info', 'VAULT // SYNCING', `[${scope.workspaceLabel}] 发现 ${toSync.length} 条新变动...`, 5000);
       let wroteCount = 0;
       let latestTitle = '';
       for (const item of toSync.slice(0, 4)) {
-        const oldKeys = oldTaskKeysByConversation(new Set([item.id])).get(item.id);
-        const res = await saveDetail(item, headers, disk, undefined, undefined, oldKeys);
+        const oldKeys = oldTaskKeysByConversation(new Set([item.id]), scope.scopeKey).get(item.id);
+        const res = await saveDetail(item, headers, disk, undefined, undefined, oldKeys, scope);
         if (res === 'written') {
           wroteCount++;
           latestTitle = (item.title || '新对话').slice(0, 14);
         }
-        await finishAssets(new Set([item.id]), headers);
+        await finishAssets(new Set([item.id]), headers, undefined, undefined, new Set(), scope);
       }
       if (wroteCount > 0) {
-        const info = await serverRequest('GET', '/health').catch(() => null);
+        const info = await serverRequest('GET', '/health', null, scope).catch(() => null);
         cachedTotalConvs = info?.conversations ?? cachedTotalConvs;
         showHudCapsule(
           'saved',
           'VAULT // SAVED',
           wroteCount === 1
-            ? `已落盘《${latestTitle}》· ${cachedTotalConvs} 篇`
-            : `已实时同步 ${wroteCount} 条更新 · ${cachedTotalConvs} 篇`,
+            ? `[${scope.workspaceLabel}] 《${latestTitle}》· ${cachedTotalConvs} 篇`
+            : `[${scope.workspaceLabel}] 实时同步 ${wroteCount} 条 · ${cachedTotalConvs} 篇`,
           2800
         );
       }
@@ -1559,18 +1838,37 @@
 
   async function announceStartupAndAutoSync() {
     try {
-      const info = await serverRequest('GET', '/health');
+      const headers = await buildApiHeaders().catch(() => null);
+      const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+      const info = await serverRequest('GET', '/health', null, scope);
+      legacyPendingFlag = Boolean(info.legacyPending);
       cachedTotalConvs = info.conversations;
-      showHudCapsule('info', 'VAULT // ONLINE', `守护就绪 · ${info.conversations} 篇`, 2800);
+      showHudCapsule('info', 'VAULT // ONLINE', `${scope.shortLabel} · ${info.conversations} 篇`, 3000);
 
-      // 定时自动增量同步（每 45 分钟打开网页时静默核对一次手机端/跨设备新增或漏网会话）
-      const lastAutoTs = Number(localStorage.getItem('cgpt_last_autosync_ts') || '0');
+      // 定时自动增量同步（每个账号/空间独立计时，切入新空间或满 45 分钟自动静默核对）
+      const autoKey = getAutoSyncKey(scope);
+      const lastAutoTs = Number(localStorage.getItem(autoKey) || '0');
       if (Date.now() - lastAutoTs >= AUTO_SYNC_INTERVAL_MS) {
-        localStorage.setItem('cgpt_last_autosync_ts', String(Date.now()));
+        localStorage.setItem(autoKey, String(Date.now()));
         setTimeout(() => syncAllToDisk(true, true), 3500);
       }
     } catch {
       showHudCapsule('warn', 'VAULT // OFFLINE', '本机备份服务未启动', 4500);
+    }
+  }
+
+  let lastObservedAccountCookie = '';
+
+  function checkCookieOrRouteChange() {
+    const curCookie = getCookie('_account');
+    if (curCookie !== lastObservedAccountCookie) {
+      lastObservedAccountCookie = curCookie;
+      scheduleScopeSwitchCheck(300);
+    }
+    if (location.href !== lastObservedHref) {
+      lastObservedHref = location.href;
+      lastSavedSig = '';
+      scheduleScopeSwitchCheck(500);
     }
   }
 
@@ -1580,6 +1878,7 @@
       return;
     }
     lastObservedHref = location.href;
+    lastObservedAccountCookie = getCookie('_account');
 
     // 1. 页面变化监听（过滤掉我们自己的 HUD 胶囊节点，避免自我触发重置定时器）
     const observer = new MutationObserver((records) => {
@@ -1589,27 +1888,21 @@
       });
       if (onlySelf) return;
 
-      if (location.href !== lastObservedHref) {
-        lastObservedHref = location.href;
-        lastSavedSig = '';
-      }
+      checkCookieOrRouteChange();
       scheduleSave(2200);
       scheduleRecentRadar(5500);
     });
     observer.observe(document.body, { childList: true, characterData: true, subtree: true });
 
-    // 2. 8 秒单会话巡检 + 25 秒活跃期最近 8 条增量雷达（彻底做到每聊完一句几秒内全自动落盘，无需手动点、无需等 1 小时！）
+    // 2. 8 秒单会话巡检 + 25 秒活跃期最近 8 条增量雷达（实时感知空间切换与新回复）
     setInterval(() => {
-      if (location.href !== lastObservedHref) {
-        lastObservedHref = location.href;
-        lastSavedSig = '';
-      }
+      checkCookieOrRouteChange();
       saveCurrentConversationToDisk(false);
     }, 8000);
 
     setInterval(quickSyncRecentConversations, 25000);
 
-    // 3. 页面启动科幻 HUD 在线提示 + 首次立刻跑一次最近 8 条快速核对（秒补刚漏掉的会话）+ 45 分钟全库深度核对
+    // 3. 页面启动科幻 HUD 在线提示 + 首次立刻跑一次最近 8 条快速核对（秒补漏网会话并自动认领旧库）+ 45 分钟全库深度核对
     setTimeout(announceStartupAndAutoSync, 1000);
     setTimeout(quickSyncRecentConversations, 2800);
     scheduleSave(2000);
@@ -1619,26 +1912,39 @@
 
   // ==================== 篡改猴菜单 ====================
 
-  GM_registerMenuCommand('🛡️ 继续备份：只补硬盘缺少的会话', () => syncAllToDisk(false, false));
+  GM_registerMenuCommand('🛡️ 继续备份：只补当前空间缺少的会话', () => syncAllToDisk(false, false));
 
-  GM_registerMenuCommand('📦 一键打包下载整个本地文件夹 (ZIP)', () => {
-    window.open(SERVER + '/export-zip', '_blank');
-  });
+  GM_registerMenuCommand('🔄 同步当前空间新增及已更新的会话', () => syncAllToDisk(true, false));
 
-  GM_registerMenuCommand('📊 查看本地文件夹备份状态', async () => {
+  GM_registerMenuCommand('💾 立即保存当前对话到当前空间', () => saveCurrentConversationToDisk(true));
+
+  GM_registerMenuCommand('📊 查看当前账号/空间与全库备份状态', async () => {
     try {
-      const info = await serverRequest('GET', '/health');
+      const headers = await buildApiHeaders().catch(() => null);
+      const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+      const info = await serverRequest('GET', '/health', null, scope);
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.4.2)\n\n` +
-        `📁 备份目录：\n${info.backupDir}\n\n` +
-        `💬 已落盘对话：${info.conversations} 个\n` +
-        `🖼️ 已落盘图片/附件：${info.assets} 个`
+        `✅ 本机备份服务运行正常！(脚本 v6.5.0 / 服务 v${info.version || '?'})\n\n` +
+        `👤 当前账号：${scope.accountLabel}\n` +
+        `🏢 当前空间：${scope.workspaceLabel}\n` +
+        `📁 当前空间目录：\n${info.backupDir}\n\n` +
+        `💬 当前空间对话：${info.conversations} 个\n` +
+        `🖼️ 当前空间附件：${info.assets} 个\n` +
+        `🌐 本地总库：共 ${info.totalSpaces || 0} 个空间 / ${info.totalConversations || info.conversations} 个对话` +
+        (info.legacyPending ? '\n\nℹ️ 检测到尚未归位的旧版备份，切换到原账号/空间后会自动迁移。' : '')
       );
     } catch (e) {
       alert(`❌ ${e.message}`);
     }
   });
 
-  GM_registerMenuCommand('💾 立即保存当前对话到本地文件夹', () => saveCurrentConversationToDisk(true));
-  GM_registerMenuCommand('🔄 同步新增及已更新的会话', () => syncAllToDisk(true, false));
+  GM_registerMenuCommand('📦 打包下载当前空间备份 (ZIP)', async () => {
+    const headers = await buildApiHeaders().catch(() => null);
+    const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false }).catch(() => activeScope);
+    window.open(SERVER + appendScopeQuery('/export-zip', scope), '_blank');
+  });
+
+  GM_registerMenuCommand('📦 打包下载全部账号与空间总库 (ZIP)', () => {
+    window.open(SERVER + '/export-zip?all=1', '_blank');
+  });
 })();
