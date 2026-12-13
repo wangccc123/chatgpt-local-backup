@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.6.0
+// @version      6.6.1
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  多账号本地备份、会话原始 JSON 与分支、历史快照、附件完整性校验。
@@ -57,7 +57,7 @@
   let lastObservedHref = '';
   let lastActivityTs = Date.now();
   let consecutiveGenSkips = 0;
-  let unchangedRetries = 0;
+  let saveCheck = null; // 仅保留当前账号、空间、会话和页面内容对应的一轮复核
   let saveAfterSync = false;
   let isSyncing = false;
   let savingCurrent = false;
@@ -104,10 +104,15 @@
 
   function watchGenerationFinish() {
     clearInterval(genWatchTimer);
+    let originId = getConversationId();
+    const originScope = activeScopeKey;
     let ticks = 0;
-    genWatchTimer = setInterval(() => {
+    const timer = setInterval(() => {
+      if (timer !== genWatchTimer) return;
+      const id = getConversationId();
+      if (!originId && id) originId = id; // 新对话开始生成时可能还没有 ID
       ticks++;
-      if (ticks > 240) {
+      if (ticks > 240 || (originId && originId !== id) || (originScope && originScope !== activeScopeKey)) {
         clearInterval(genWatchTimer);
         genWatchTimer = null;
         return;
@@ -115,16 +120,19 @@
       if (!isGeneratingReply()) {
         clearInterval(genWatchTimer);
         genWatchTimer = null;
+        const target = id && { id, scopeKey: activeScopeKey, signature: buildPageSignature(id) };
         lastSavedSig = ''; // 强制重新核对远端最新消息
         scheduleSave(1200);
         scheduleRecentRadar(3500);
         setTimeout(() => {
+          if (!target || saveCheck || !isCurrentSaveTarget(target)) return;
           lastSavedSig = '';
           scheduleSave(500);
           scheduleRecentRadar(2000);
         }, 7500);
       }
     }, 1200);
+    genWatchTimer = timer;
   }
 
   function parseJwtPayload(token) {
@@ -580,7 +588,7 @@
       pendingAssets.clear();
       lastSavedSig = '';
       cachedTotalConvs = null;
-      unchangedRetries = 0;
+      cancelSaveCheck();
       showHudCapsule('info', 'VAULT // SPACE', `已切换 · ${scope.shortLabel}`, 3200);
       if (opts.triggerSyncOnSwitch !== false) {
         scheduleSave(1500);
@@ -1812,20 +1820,51 @@
   function buildPageSignature(id) {
     const nodes = Array.from(document.querySelectorAll('[data-message-author-role]'));
     if (nodes.length > 0) {
-      return JSON.stringify([activeScopeKey, id, document.title, nodes.map((n) => [
-        n.getAttribute('data-message-id'),
-        n.getAttribute('data-message-author-role'),
-        (n.innerText || '').length,
-        (n.innerText || '').slice(-120),
-      ])]);
+      return JSON.stringify([activeScopeKey, id, document.title, nodes.map((n) => {
+        const text = n.innerText || '';
+        return [n.getAttribute('data-message-id'), n.getAttribute('data-message-author-role'),
+          text.length, text.slice(-120)];
+      })]);
     }
-    // 兜底：即使 ChatGPT 前端调整了 data-message-author-role 属性，也能通过主容器文本变化精准感知新回复
-    const mainEl = document.querySelector('main') || document.body;
-    const txt = mainEl ? (mainEl.innerText || '') : '';
+    // 页面结构变化时回退到正文，排除脚本自己的提示和进度面板，避免复核使自身失效。
+    const main = document.querySelector('main');
+    const body = document.body;
+    const txt = main?.innerText ?? (body?.childNodes?.length
+      ? Array.from(body.childNodes)
+        .filter(n => n.id !== 'cgpt-hud-capsule' && n.id !== 'cgpt-sync-toast'
+          && n.nodeName !== 'SCRIPT' && n.nodeName !== 'STYLE')
+        .map(n => n.innerText ?? (n.nodeType === 3 ? n.textContent : '')).join('\n')
+      : body?.innerText || '');
     return JSON.stringify([activeScopeKey, id, document.title, txt.length, txt.slice(-200)]);
   }
 
-  async function saveCurrentConversationToDisk(force = false) {
+  function isCurrentSaveTarget(target) {
+    return target.scopeKey === activeScopeKey && target.id === getConversationId()
+      && target.signature === buildPageSignature(target.id);
+  }
+
+  function cancelSaveCheck() {
+    if (saveCheck?.timer != null) clearTimeout(saveCheck.timer);
+    saveCheck = null;
+  }
+
+  function queueSaveCheck(check, attachmentStatus) {
+    check.retries++;
+    showHudCapsule('info', 'VAULT // VERIFYING',
+      `正在复核正文（${check.retries}/2）${attachmentStatus ? ' · ' + attachmentStatus : ''}`, 4000);
+    check.timer = setTimeout(() => {
+      // 已进入事件队列的旧回调即使来不及取消，也不能触发其他对话的保存。
+      if (saveCheck !== check) return;
+      check.timer = null;
+      if (!isCurrentSaveTarget(check)) {
+        cancelSaveCheck();
+        return;
+      }
+      return saveCurrentConversationToDisk(false, check);
+    }, 4000);
+  }
+
+  async function saveCurrentConversationToDisk(force = false, retry = null) {
     if (isSyncing || savingCurrent) {
       if (force) alert('另一个保存任务正在运行，请在结束后再试。');
       else if (isSyncing) saveAfterSync = true;
@@ -1833,6 +1872,10 @@
       return;
     }
     const id = getConversationId();
+    if (saveCheck && (force || !isCurrentSaveTarget(saveCheck))) cancelSaveCheck();
+    if (retry && retry !== saveCheck) return;
+    // DOM 变化和定时巡检可能同时触发。等待中的同一轮复核由自己的计时器推进。
+    if (saveCheck?.timer != null) return;
     if (!id) {
       if (force) alert('请先打开要保存的对话。');
       return;
@@ -1845,11 +1888,18 @@
     consecutiveGenSkips = 0;
 
     savingCurrent = true;
+    let check;
     try {
       const headers = await buildApiHeaders();
       const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+      if (id !== getConversationId() || scope.scopeKey !== activeScopeKey) return;
       const signature = buildPageSignature(id);
+      if (saveCheck && saveCheck.signature !== signature) cancelSaveCheck();
+      if (retry && retry !== saveCheck) return;
       if (!force && signature === lastSavedSig) return;
+      saveCheck ??= { id, scopeKey: scope.scopeKey, signature, retries: 0, timer: null, attempted: new Set() };
+      check = saveCheck;
+      const stillCurrent = () => saveCheck === check && isCurrentSaveTarget(check);
 
       let disk = await readDiskStatus(scope);
       if (legacyPendingFlag) {
@@ -1860,6 +1910,7 @@
         const moved = await maybeReclaimFromSiblings(scope, [id]);
         if (moved > 0) disk = await readDiskStatus(scope);
       }
+      if (!stillCurrent()) return;
       cachedTotalConvs = Object.keys(disk).length;
       const entry = disk[id];
       const oldKeys = oldTaskKeysByConversation(new Set([id]), scope.scopeKey).get(id);
@@ -1867,45 +1918,36 @@
         showHudCapsule('info', 'VAULT // SYNCING', `${scope.workspaceLabel} 实时落盘...`, 3500);
       }
       const result = await saveDetail({ id }, headers, disk, undefined, undefined, oldKeys, scope);
+      if (!stillCurrent()) return;
       if (result === 'stale') {
         if (force) alert('硬盘上已有较新或同时写入的备份，已保留该版本。');
         return;
       }
-      const { pending, renderError } = await finishAssets(new Set([id]), headers, undefined, undefined, new Set(), scope);
-      if (result === 'unchanged') {
-        // 刚回答完但远端接口可能延迟 1~2 秒才提交新节点：不锁死签名，4 秒后自动复核一次（即使旧轮次有未下载的超大附件也不跳过复核）
-        if (!force && unchangedRetries < 2) {
-          unchangedRetries++;
-          showHudCapsule('saved', 'VAULT // IN SYNC', `${scope.workspaceLabel} 已对齐 · ${cachedTotalConvs} 篇`, 1800);
-          setTimeout(() => saveCurrentConversationToDisk(false), 4000);
-        } else {
-          unchangedRetries = 0;
-          lastSavedSig = signature;
-          if (pending || renderError) {
-            showHudCapsule('warn', 'VAULT // PARTIAL', `正文已保存 · ${pending} 项附件待核对`, 4800);
-            if (force) {
-              alert(`正文已写入 [${scope.shortLabel}]。还有 ${pending} 项附件待下载或回填。\n${renderError || '请查看空间目录下的「附件校验报告.md」。'}`);
-            }
-          } else if (force) {
-            alert(`当前对话已在 [${scope.shortLabel}] 备份中，内容相同。`);
-          }
-        }
-        return;
-      }
-      if (pending || renderError) {
-        unchangedRetries = 0;
-        lastSavedSig = signature;
-        showHudCapsule('warn', 'VAULT // PARTIAL', `正文已保存 · ${pending} 项附件待核对`, 4800);
-        if (force) {
-          alert(`正文已写入 [${scope.shortLabel}]。还有 ${pending} 项附件待下载或回填。\n${renderError || '请查看空间目录下的「附件校验报告.md」。'}`);
-        }
+      const { pending, renderError } = await finishAssets(new Set([id]), headers, undefined, undefined, check.attempted, scope);
+      if (!stillCurrent()) return;
+      const attachmentStatus = pending ? `${pending} 项附件待核对` : renderError ? '附件回填待核对' : '';
+      // 接口可能还没返回新回复。既不能因旧附件待补而提前锁定正文，也不能提前报告成功。
+      if (result === 'unchanged' && !force && check.retries < 2) {
+        queueSaveCheck(check, attachmentStatus);
         return;
       }
 
-      unchangedRetries = 0;
       lastSavedSig = signature;
+      if (attachmentStatus) {
+        showHudCapsule('warn', 'VAULT // PARTIAL', `正文已保存 · ${attachmentStatus}`, 4800);
+        if (force) {
+          alert(`正文已写入 [${scope.shortLabel}]。${attachmentStatus}。\n${renderError || '请查看空间目录下的「附件校验报告.md」。'}`);
+        }
+        return;
+      }
+      if (result === 'unchanged') {
+        showHudCapsule('saved', 'VAULT // IN SYNC', `${scope.workspaceLabel} 已对齐 · ${cachedTotalConvs} 篇`, 1800);
+        if (force) alert(`当前对话已在 [${scope.shortLabel}] 备份中，内容相同。`);
+        return;
+      }
       if (result === 'written') {
         const latestInfo = await serverRequest('GET', '/health', null, scope).catch(() => null);
+        if (!stillCurrent()) return;
         const totalNow = latestInfo?.conversations ?? (entry == null ? (cachedTotalConvs || 0) + 1 : cachedTotalConvs);
         cachedTotalConvs = totalNow;
         const shortTitle = (document.title || '当前对话').replace(/\s*[-|]\s*ChatGPT\s*$/i, '').trim().slice(0, 14);
@@ -1916,6 +1958,7 @@
       if (force) alert('保存失败：' + error.message);
       else console.warn('[ChatGPT落盘备份] 自动保存失败', error);
     } finally {
+      if (check && saveCheck === check && check.timer === null) cancelSaveCheck();
       savingCurrent = false;
     }
   }
@@ -2037,6 +2080,8 @@
   function checkCookieOrRouteChange() {
     const curCookie = getCookie('_account');
     if (curCookie !== lastObservedAccountCookie) {
+      cancelSaveCheck();
+      lastSavedSig = '';
       lastObservedAccountCookie = curCookie;
       cookieWorkspaceChangeTs = Date.now();
       capturedWorkspaceId = curCookie || 'personal';
@@ -2044,6 +2089,7 @@
     }
     if (location.href !== lastObservedHref) {
       lastObservedHref = location.href;
+      cancelSaveCheck();
       lastSavedSig = '';
       scheduleScopeSwitchCheck(400);
     }
@@ -2177,7 +2223,7 @@
       const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
       const info = await serverRequest('GET', '/health', null, scope);
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.6.0 / 服务 v${info.version || '?'})\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.6.1 / 服务 v${info.version || '?'})\n\n` +
         `👤 当前账号：${scope.accountLabel}\n` +
         `🏢 当前空间：${scope.workspaceLabel}\n` +
         `📁 当前空间目录：\n${info.backupDir}\n\n` +
