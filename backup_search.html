@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>搜索本地对话 · ChatGPT 备份库</title>
+<style>
+:root{color-scheme:light dark;--fg:#1b302c;--muted:#526961;--bg:#f5f7f5;--card:#fff;--line:#d9e2de;--accent:#076654;--tint:#e4f4ec}
+@media(prefers-color-scheme:dark){:root{--fg:#edf7f4;--muted:#a7bfb6;--bg:#131c1a;--card:#1c2926;--line:#374843;--accent:#78d8ba;--tint:#173e33}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 system-ui,"PingFang SC",sans-serif}
+header,main{margin:auto;width:min(94%,1160px)}
+header{padding:40px 0 22px}
+h1{font-size:27px;font-weight:650;margin:0 0 20px}
+h2{line-height:1.4;font-size:21px;margin:8px 0 14px;overflow-wrap:anywhere}
+form{display:flex;gap:10px;flex-wrap:wrap}
+input,select,button{border:1px solid var(--line);border-radius:10px;padding:10px 14px;font:inherit;color:inherit;background:var(--card);min-width:0}
+input{flex:1 0 200px;max-width:100%}
+select{max-width:280px}
+button{cursor:pointer}
+button[type=submit]{background:#08755e;color:white;padding-inline:26px;border-color:transparent}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button:disabled{cursor:wait;opacity:.7}
+.note,small{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+main{display:grid;grid-template-columns:minmax(285px,36%) 1fr;gap:20px;padding-bottom:40px}
+section{overflow:auto;max-height:calc(100vh - 240px);border:1px solid var(--line);border-radius:15px;background:var(--card);min-height:330px;min-width:0}
+#status{padding:15px 18px;margin:0}
+#hits button{border:0;border-top:1px solid var(--line);border-radius:0;display:block;width:100%;text-align:left;padding:16px 18px;overflow-wrap:anywhere}
+#hits button:hover,#hits [aria-pressed=true]{background:var(--tint)}
+#hits [aria-pressed=true]{box-shadow:inset 3px 0 var(--accent)}
+b,small{display:block}
+#hits span{font-size:14px;display:block;margin:6px 0}
+#reader{padding:22px 28px}
+.reader-actions{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}
+.reader-actions a{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--accent);font-size:13.5px;font-weight:500;text-decoration:none}
+.reader-actions a:hover{border-color:var(--accent);background:var(--tint)}
+#text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px;line-height:1.85}
+#more{margin-top:14px;color:var(--accent)}
+mark{background:#ffe38a;color:#312709}
+@media(max-width:760px){header{padding-top:20px}main{grid-template-columns:1fr}section{max-height:none;min-height:0}section:first-child{max-height:40vh}input{flex-basis:100%}select{flex:1}#reader{padding:18px}}
+</style>
+</head>
+<body>
+<header>
+<h1>搜索本地对话</h1>
+<form id="form">
+  <input id="q" type="search" aria-label="关键词或概念" placeholder="输入关键词或想找的内容" required maxlength="512" autofocus>
+  <select id="scope" aria-label="搜索范围"><option value="">全部账号与空间</option></select>
+  <select id="mode" aria-label="匹配方式"><option value="fulltext">全文匹配</option><option value="semantic">语义搜索</option></select>
+  <button type="submit" id="go" disabled>搜索</button>
+</form>
+<p class="note" id="hint">仅搜索本地最新整理版的标题、项目和对话正文。</p>
+</header>
+<main>
+<section aria-label="结果"><p class="note" id="status" role="status">正在读取备份目录…</p><div id="hits"></div></section>
+<section id="reader" aria-label="对话正文"><small id="source"></small>
+<h2 id="title">从搜索结果中选择一条对话</h2>
+<div class="reader-actions" id="actions" hidden></div>
+<div id="text">全文匹配适合查找原句、文件名和代码。语义搜索可以查找意思相近的内容。</div>
+<button hidden id="more">继续阅读</button>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const el = (tag, text) => { const n = document.createElement(tag); n.textContent = text; return n; };
+let readVersion = 0, lastQuery = '';
+async function call(action, args = {}) {
+  const r = await fetch('/search', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...args})});
+  const data = await r.json();
+  if (!data.ok) throw new Error(data.error || '读取失败');
+  return data;
+}
+function highlight(target, text) {
+  if (!lastQuery) { target.append(text); return; }
+  const needle = lastQuery.replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&');
+  let start = 0;
+  for (const match of text.matchAll(new RegExp(needle,'gi'))) {
+    target.append(text.slice(start, match.index), el('mark',match[0]));
+    start = match.index + match[0].length;
+  }
+  target.append(text.slice(start));
+}
+const label = h => [h.accountLabel, h.workspaceLabel, h.project, h.updatedAt.slice(0,10)].filter(Boolean).join(' · ');
+const viewUrl = rel => '/view/' + String(rel || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+async function openHit(h, button, offset=0) {
+  const v = ++readVersion;
+  if (!offset) {
+    document.querySelectorAll('#hits button').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
+    $('reader').scrollTop=0;
+    $('title').textContent = h.title || '未命名对话';
+    $('source').textContent = label(h);
+    const actions = $('actions');
+    actions.replaceChildren();
+    if (h.htmlPath) {
+      const openRich = el('a', '🌐 打开完整排版对话');
+      openRich.href = viewUrl(h.htmlPath);
+      openRich.target = '_blank';
+      openRich.rel = 'noopener';
+      actions.append(openRich);
+    }
+    const spaceIdx = (h.relDir ? h.relDir + '/' : '') + 'index.html';
+    const openSpace = el('a', '📂 打开空间目录');
+    openSpace.href = viewUrl(spaceIdx);
+    openSpace.target = '_blank';
+    openSpace.rel = 'noopener';
+    actions.append(openSpace);
+    actions.hidden = false;
+    $('text').textContent = '正在读取…';
+  }
+  $('more').hidden = true;
+  try {
+    const data = await call('read',{id:h.id,scopeKey:h.scopeKey,offset});
+    if (v !== readVersion) return;
+    if (!offset) $('text').replaceChildren();
+    highlight($('text'),data.text || '此对话没有可展示的正文。');
+    $('more').hidden = data.nextOffset == null;
+    $('more').onclick = () => openHit(h, button, data.nextOffset);
+  } catch(e) { if (v === readVersion) $('text').textContent = e.message; }
+}
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  if ($('go').disabled || !$('q').value.trim()) return;
+  ++readVersion;
+  lastQuery = $('q').value.trim();
+  $('go').disabled = true;
+  $('status').textContent = '正在搜索本地对话…';
+  $('hits').replaceChildren();
+  $('title').textContent = '搜索结果';
+  $('text').replaceChildren();
+  $('source').replaceChildren();
+  $('actions').replaceChildren();
+  $('actions').hidden = true;
+  $('more').hidden = true;
+  try {
+    const {results} = await call('query',{query:lastQuery,scopeKey:$('scope').value,mode:$('mode').value});
+    $('status').textContent = results.length===50 ? '显示最相关的 50 条' : '找到 '+results.length+' 条对话';
+    if (!results.length) $('text').textContent='可以缩短搜索词，或切换匹配方式。';
+    for (const h of results) {
+      const b = el('button',''), snippet = el('span',''), title = el('b','');
+      highlight(title,h.title || '未命名对话');
+      highlight(snippet,h.snippet);
+      b.append(title,snippet,el('small',label(h)));
+      b.onclick = () => openHit(h,b);
+      $('hits').append(b);
+    }
+    if (results.length) openHit(results[0],$('hits').firstChild);
+  } catch(e) { $('status').textContent = e.message; }
+  finally { $('go').disabled = false; }
+};
+(async () => {
+  const {spaces,model} = await call('spaces');
+  for (const s of spaces) $('scope').add(new Option(s.accountLabel+' / '+s.workspaceLabel,s.scopeKey));
+  const requested = new URLSearchParams(location.hash.slice(1)).get('scope');
+  if (requested) {
+    if (!spaces.some(s=>s.scopeKey===requested)) throw new Error('该工作空间没有可搜索的本地会话，请返回目录核对。');
+    $('scope').value=requested;
+  }
+  $('hint').textContent += ' 语义模式使用'+(model ? '本机模型 '+model : '内置关联词与本地词语共现统计')+'。';
+  $('status').textContent=spaces.length ? '输入搜索词开始查找。' : '当前没有可搜索的对话，备份后刷新页面。';
+  $('go').disabled=!spaces.length;
+})().catch(e=>$('status').textContent=e.message);
+</script>
+</body>
+</html>

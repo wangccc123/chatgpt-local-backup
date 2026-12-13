@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.5.1
+// @version      6.6.0
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
-// @description  本地备份用户消息、最终答复和附件，支持多账号与多工作空间自动分目录隔离备份，增量同步与附件续传。
+// @description  多账号本地备份、会话原始 JSON 与分支、历史快照、附件完整性校验。
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @grant        GM_registerMenuCommand
@@ -339,7 +339,7 @@
         url: SERVER + finalPath,
         headers: finalBody ? { 'Content-Type': 'application/json' } : {},
         data: finalBody ? JSON.stringify(finalBody) : undefined,
-        timeout: path === '/rerender' ? 300000 : 20000,
+        timeout: ['/rerender', '/verify-assets'].includes(path) ? 300000 : 20000,
         onload: (r) => {
           if (r.status >= 200 && r.status < 300) {
             try {
@@ -348,13 +348,24 @@
               else resolve(reply);
             } catch { reject(new Error('本机备份服务返回了无效的 JSON')); }
           } else {
-            reject(new Error(`本机服务返回 HTTP ${r.status}`));
+            let reason;
+            try { reason = JSON.parse(r.responseText).error; } catch {}
+            reject(new Error(reason || `本机服务返回 HTTP ${r.status}`));
           }
         },
         onerror: () => reject(new Error('无法连接本机备份服务 (127.0.0.1:18765)，请确认后台服务已运行')),
         ontimeout: () => reject(new Error('连接本机备份服务超时')),
       });
     });
+  }
+
+  function assetError(code, httpStatus) {
+    return Object.assign(new Error(code), { assetCode: code, httpStatus });
+  }
+
+  async function sha256Hex(blob) {
+    const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
   }
 
   async function fetchAndSaveAssetToDisk(url, suggestedName = '', isImage = false, customKey = '', signal, scope = null) {
@@ -382,19 +393,26 @@
             url,
             responseType: 'blob',
             timeout: 25000,
+            onprogress: event => {
+              if (event.loaded > MAX_ASSET_BYTES) {
+                reject(assetError('oversize'));
+                request?.abort();
+              }
+            },
             onload: (r) => {
               if (r.status >= 200 && r.status < 300 && r.response) resolve(r.response);
-              else reject(new Error(`HTTP ${r.status}`));
+              else reject(assetError('download', r.status));
             },
             onerror: reject,
             onabort: () => reject(new Error('附件下载已中止')),
-            ontimeout: () => reject(new Error('timeout')),
+            ontimeout: () => reject(assetError('timeout')),
           });
           signal?.addEventListener('abort', cancel, { once: true });
         }).finally(() => signal?.removeEventListener('abort', cancel));
       }
 
-      if (!blob || blob.size === 0 || blob.size > MAX_ASSET_BYTES) return null;
+      if (!blob || !blob.size) throw assetError('empty');
+      if (blob.size > MAX_ASSET_BYTES) throw assetError('oversize');
 
       const sniffed = await sniffImageMime(blob);
       const mime = sniffed || blob.type || (isImage ? 'image/png' : 'application/octet-stream');
@@ -404,18 +422,18 @@
       const ext = hasKnownExt
         ? suggestedName.split('.').pop().toLowerCase()
         : guessExtFromMime(mime, finalIsImg ? 'png' : 'bin');
-      const cleanBase = sanitizeFilename(suggestedName.replace(/\.[^.]+$/, ''), 40) || (finalIsImg ? 'image' : 'file');
+      const cleanBase = sanitizeFilename(suggestedName.replace(/\.[^.]+$/, ''), 40)
+        .replace(/^\.+/, '').replace(/[\u0000-\u001f]/g, '_') || (finalIsImg ? 'image' : 'file');
       const filename = `${cleanBase}_${keyId}.${ext}`;
+      const sha256 = await sha256Hex(blob);
       const base64 = await blobToBase64(blob);
 
       signal?.throwIfAborted();
-      await serverRequest('POST', '/asset', { keyId, filename, base64 }, scope);
-      if (!scope || scope.scopeKey === activeScopeKey) knownAssets.set(keyId, filename);
-      return { keyId, filename, isImage: finalIsImg };
-    } catch (e) {
-      signal?.throwIfAborted();
-      console.debug('[ChatGPT落盘备份] 资源跳过:', suggestedName || url, e);
-      return null;
+      const reply = await serverRequest('POST', '/asset', { keyId, filename, base64, sha256, size: blob.size }, scope)
+        .catch(error => { throw assetError(/SHA-256/.test(error.message) ? 'checksum' : 'write'); });
+      if (reply.sha256 !== sha256 || reply.size !== blob.size || !reply.filename) throw assetError('checksum');
+      if (!scope || scope.scopeKey === activeScopeKey) knownAssets.set(keyId, reply.filename);
+      return { keyId, filename: reply.filename, isImage: finalIsImg };
     } finally {
       pendingAssets.delete(keyId);
     }
@@ -997,7 +1015,45 @@
       }
     }
 
-    if (!messages.length) return null;
+    if (!Object.keys(mapping).length) return null;
+    // Visit each off-path node once, without changing the active transcript or the raw tree.
+    const branchAssets = [];
+    for (const [branchNodeId, other] of Object.entries(mapping)) {
+      if (visited.has(branchNodeId)) continue;
+      const msg = other?.message;
+      if (!msg || !['user', 'assistant', 'tool'].includes(msg.author?.role)) continue;
+      const seen = new Set();
+      function remember(ref) {
+        if (!ref || seen.has(ref.keyId)) return;
+        seen.add(ref.keyId);
+        branchAssets.push({ nodeId: branchNodeId, keyId: ref.keyId, filename: ref.filename, isImage: ref.isImage });
+      }
+      const parts = Array.isArray(msg.content?.parts) ? msg.content.parts : [];
+      for (const part of parts) {
+        if (typeof part?.asset_pointer !== 'string') continue;
+        const img = part.content_type === 'image_asset_pointer' || Boolean(part.width);
+        remember(registerFilePointer(part.asset_pointer, img ? 'image.png' : 'file', img));
+      }
+      const meta = msg.metadata || {};
+      for (const att of Array.isArray(meta.attachments) ? meta.attachments : []) {
+        if (att?.id) remember(registerFilePointer(att.id, att.name || 'attachment', /^image\//i.test(att.mime_type || '')));
+      }
+      const outputs = meta.aggregate_result?.messages;
+      for (const output of Array.isArray(outputs) ? outputs : []) {
+        if (output?.message_type === 'image' && output.image_url) {
+          remember(registerFilePointer(output.image_url, 'chart.png', true));
+        }
+      }
+      if (msg.author.role === 'assistant') {
+        for (const part of [...parts, meta.model_dil_v2?.fallbackMarkdown]) {
+          const text = typeof part === 'string' ? part : part?.text;
+          if (typeof text !== 'string') continue;
+          for (const m of text.matchAll(/\]\((sandbox:\/mnt\/data\/(?:[^()\s]|\([^()\s]*\))+)\)/g)) {
+            remember(registerSandboxLink(msg.id, m[1]));
+          }
+        }
+      }
+    }
     const updatedMs = versionTime(data.update_time) ?? versionTime(data.create_time) ?? Date.now();
     return {
       id: convId,
@@ -1008,6 +1064,7 @@
       remoteUpdateTime: data.update_time ?? null,
       messageCount: messages.length,
       messages,
+      branchAssets,
     };
   }
 
@@ -1015,7 +1072,7 @@
     if (a.kind === 'sandbox') {
       const url = `/backend-api/conversation/${encodeURIComponent(a.convId)}/interpreter/download?message_id=${encodeURIComponent(a.messageId)}&sandbox_path=${encodeURIComponent(a.sandboxPath)}`;
       const r = await apiFetchWithRetry(url, headers, onWait, signal);
-      if (!r.ok) return null;
+      if (!r.ok) throw assetError('download', r.status);
       const d = await r.json();
       if (d?.download_url) {
         return await fetchAndSaveAssetToDisk(
@@ -1042,7 +1099,7 @@
         onWait, signal
       );
     }
-    if (!r.ok) return null;
+    if (!r.ok) throw assetError('download', r.status);
     const d = await r.json();
     if (d?.download_url) {
       return await fetchAndSaveAssetToDisk(
@@ -1087,8 +1144,9 @@
     return Number.isFinite(ms) ? ms : null;
   }
 
-  async function readDiskStatus(scope = null) {
-    const status = await serverRequest('GET', '/status', null, scope);
+  async function readDiskStatus(scope = null, checkRaw = false) {
+    const status = await serverRequest('GET', checkRaw ? '/status?checkRaw=1' : '/status', null, scope);
+    if (!status?.rawArchive) throw new Error('请先更新并重启本机备份服务至 v6.6.0 或更高版本');
     if (!status?.conversations || typeof status.conversations !== 'object' || Array.isArray(status.conversations)) {
       throw new Error('本机服务未返回会话索引');
     }
@@ -1179,7 +1237,9 @@
     const previous = GM_getValue(CHECKPOINT_PREFIX + item.id, null);
     const r = await apiFetchWithRetry('/backend-api/conversation/' + encodeURIComponent(item.id), headers, onWait, signal);
     if (!r.ok) throw new Error('会话详情 HTTP ' + r.status);
-    const detail = await r.json();
+    // 保留原始 JSON 文本，避免 JS 数字精度、重新序列化和正文清洗改变原始记录。
+    const rawConversation = await r.text();
+    const detail = JSON.parse(rawConversation);
     const queue = new Map();
     const project = item.project || disk[item.id]?.project || previous?.project || '';
     const parsed = parseConversationFast(item.id, detail, project, queue);
@@ -1204,7 +1264,7 @@
         GM_setValue(key, { ...task, contentRevision: CONTENT_REVISION, writeId, scopeKey: scope?.scopeKey || '' });
       }
       const reply = await serverRequest('POST', '/conversation', {
-        ...parsed, expectedWriteRevision: entry?.writeRevision ?? null,
+        ...parsed, rawConversation, expectedWriteRevision: entry?.writeRevision ?? null,
       }, scope);
       if (reply.written === false && !reply.unchanged) {
         for (const [key, prior] of priorTasks) {
@@ -1240,28 +1300,39 @@
     }
   }
 
-  async function finishAssets(visibleIds, headers, setStatus, signal, attempted = new Set(), scope = null) {
+  async function finishAssets(visibleIds, headers, setStatus, signal, attempted = new Set(), scope = null, allowed = null) {
     const scopeKey = scope?.scopeKey || '';
-    const jobs = pendingTasks(visibleIds, scopeKey).filter(({ key, task }) => task.contentRevision === CONTENT_REVISION && !attempted.has(key));
+    const jobs = pendingTasks(visibleIds, scopeKey).filter(({ key, task }) =>
+      task.contentRevision === CONTENT_REVISION && !attempted.has(key) && (!allowed || allowed.has(task.keyId)));
     const ready = [];
+    const failures = [];
+    const failure = (id, task, code, httpStatus) => ({
+      conversationId: id, keyId: task.keyId, filename: task.suggestedName, code, httpStatus,
+    });
     let renderError = '';
     for (const [i, { id, key, task }] of jobs.entries()) {
       signal?.throwIfAborted();
       attempted.add(key);
+      const sizeKey = `asset-limit/${MAX_ASSET_BYTES}/${scopeKey}/${task.keyId}`;
+      const needsDownload = !knownAssets.has(task.keyId) && !GM_getValue(sizeKey, false);
       if (setStatus) setStatus('补齐附件 ' + (i + 1) + '/' + jobs.length);
       try {
         if (knownAssets.has(task.keyId)) {
-          ready.push({ id, key });
+          ready.push({ id, key, task });
+        } else if (GM_getValue(sizeKey, false)) {
+          failures.push(failure(id, task, 'oversize'));
         } else {
           const onWait = setStatus && ((s) => setStatus('文件接口冷却，' + s + ' 秒后继续'));
           const saved = await downloadQueuedAsset(task, headers, onWait, signal, scope);
-          if (saved) ready.push({ id, key });
-          if (signal && i + 1 < jobs.length) await pause(jitter(), signal);
+          if (!saved) throw assetError('download');
+          ready.push({ id, key, task });
         }
       } catch (error) {
         signal?.throwIfAborted();
-        console.debug('[ChatGPT落盘备份] 附件保留待补', task.keyId, error);
+        if (error.assetCode === 'oversize') GM_setValue(sizeKey, true);
+        failures.push(failure(id, task, error.assetCode || 'download', error.httpStatus));
       }
+      if (signal && needsDownload && i + 1 < jobs.length) await pause(jitter(), signal);
     }
     if (ready.length) {
       try {
@@ -1274,6 +1345,16 @@
         });
       } catch (error) {
         renderError = error.message;
+        for (const { id, key, task } of ready) {
+          if (GM_getValue(key, null)) failures.push(failure(id, task, 'render'));
+        }
+      }
+    }
+    if (failures.length) {
+      try {
+        await serverRequest('POST', '/asset-failures', { failures }, scope);
+      } catch (error) {
+        renderError = `失败清单未写入，${error.message}`;
       }
     }
     return { pending: pendingTasks(visibleIds, scopeKey).length, renderError };
@@ -1599,7 +1680,7 @@
     };
   }
 
-  async function syncAllToDisk(includeUpdates = false, isAuto = false) {
+  async function syncAllToDisk(includeUpdates = false, isAuto = false, fillRaw = false) {
     let headers;
     let scope;
     try {
@@ -1621,6 +1702,7 @@
     let synced = 0;
     let skipped = 0;
     let bodyFailures = 0;
+    let stale = 0;
     const visibleIds = new Set();
     function show() {
       if (!toast) toast = createProgressToast(() => controller.abort());
@@ -1636,7 +1718,7 @@
     };
     try {
       setStatus(`正在读取 [${scope.shortLabel}] 本机索引…`);
-      let disk = await readDiskStatus(scope);
+      let disk = await readDiskStatus(scope, fillRaw);
       cachedTotalConvs = Object.keys(disk).length;
       setStatus(`[${scope.shortLabel}] 硬盘已有 ${cachedTotalConvs} 条会话，正在核对云端目录`);
       const { items, issues } = await collectAllConversationStubs(headers, setStatus, signal);
@@ -1644,7 +1726,7 @@
       if (legacyPendingFlag && items.length) {
         const migrated = await maybeClaimLegacy(scope, items.slice(0, 30).map((it) => it.id));
         if (migrated) {
-          disk = await readDiskStatus(scope);
+          disk = await readDiskStatus(scope, fillRaw);
           cachedTotalConvs = Object.keys(disk).length;
         }
       }
@@ -1652,15 +1734,17 @@
       if (missingBeforeReclaim.length) {
         const moved = await maybeReclaimFromSiblings(scope, missingBeforeReclaim);
         if (moved > 0) {
-          disk = await readDiskStatus(scope);
+          disk = await readDiskStatus(scope, fillRaw);
           cachedTotalConvs = Object.keys(disk).length;
           setStatus(`[${scope.shortLabel}] 已从历史混存拆分 ${moved} 条至本空间，继续核对增量…`);
         }
       }
       await reconcileOldTasks(visibleIds, disk, scope);
       const oldTasks = oldTaskKeysByConversation(visibleIds, scope.scopeKey);
-      const changed = items.filter((item) =>
-        includeUpdates ? needsBackup(item, disk) : !Object.hasOwn(disk, item.id));
+      const changed = items.filter((item) => {
+        if (fillRaw) return Object.hasOwn(disk, item.id) && !disk[item.id]?.hasRaw;
+        return includeUpdates ? needsBackup(item, disk) : !Object.hasOwn(disk, item.id);
+      });
       skipped = items.length - changed.length;
       const pendingBefore = pendingTasks(visibleIds, scope.scopeKey).filter(({ task }) => task.contentRevision === CONTENT_REVISION).length;
 
@@ -1678,6 +1762,7 @@
         try {
           const result = await saveDetail(item, headers, disk, (s) => setStatus('接口冷却，' + s + ' 秒后继续', true), signal, oldTasks.get(item.id), scope);
           if (result === 'written') synced++;
+          else if (result === 'stale') stale++;
           else skipped++;
         } catch (error) {
           signal.throwIfAborted();
@@ -1690,16 +1775,17 @@
       const pending = completed.pending;
       const renderError = completed.renderError || resumed.renderError;
       signal.throwIfAborted();
-      const incomplete = issues.length || bodyFailures || pending || renderError;
+      const incomplete = issues.length || bodyFailures || stale || pending || renderError;
       if (!items.length && !issues.length) {
         if (!isAuto) show().done(`扫描完成，[${scope.shortLabel}] 没有历史对话。`);
         return;
       }
       const rows = [
-        incomplete ? `[${scope.shortLabel}] 同步未全部完成。` : `✅ [${scope.shortLabel}] 增量同步完成。`,
-        '新增/更新 ' + synced + ' 条，已对齐 ' + skipped + ' 条' + (bodyFailures ? '，失败 ' + bodyFailures + ' 条' : '') + '。',
+        incomplete ? `[${scope.shortLabel}] 同步未全部完成。` : `✅ [${scope.shortLabel}] ${fillRaw ? '分支补录' : '增量同步'}完成。`,
+        '新增/更新 ' + synced + (fillRaw ? ' 条，跳过 ' : ' 条，已对齐 ') + skipped + ' 条' + (bodyFailures ? '，失败 ' + bodyFailures + ' 条' : '') + '。',
       ];
-      if (pending) rows.push('待补附件 ' + pending + ' 项。');
+      if (stale) rows.push('有 ' + stale + ' 条因本地版本较新或并发写入而未更新。');
+      if (pending) rows.push('待补附件 ' + pending + ' 项，详情见空间目录下的「附件校验报告.md」。');
       if (issues.length) rows.push('目录提示：' + issues.join('、'));
       if (renderError) rows.push('回填提示：' + renderError);
       show().done(rows.join('\n'), incomplete ? 4500 : 2500);
@@ -1785,8 +1871,9 @@
         if (force) alert('硬盘上已有较新或同时写入的备份，已保留该版本。');
         return;
       }
+      const { pending, renderError } = await finishAssets(new Set([id]), headers, undefined, undefined, new Set(), scope);
       if (result === 'unchanged') {
-        // 刚回答完但远端接口可能延迟 1~2 秒才提交新节点：不锁死签名，4 秒后自动复核一次
+        // 刚回答完但远端接口可能延迟 1~2 秒才提交新节点：不锁死签名，4 秒后自动复核一次（即使旧轮次有未下载的超大附件也不跳过复核）
         if (!force && unchangedRetries < 2) {
           unchangedRetries++;
           showHudCapsule('saved', 'VAULT // IN SYNC', `${scope.workspaceLabel} 已对齐 · ${cachedTotalConvs} 篇`, 1800);
@@ -1794,14 +1881,29 @@
         } else {
           unchangedRetries = 0;
           lastSavedSig = signature;
-          if (force) alert(`当前对话已在 [${scope.shortLabel}] 备份中，内容相同。`);
+          if (pending || renderError) {
+            showHudCapsule('warn', 'VAULT // PARTIAL', `正文已保存 · ${pending} 项附件待核对`, 4800);
+            if (force) {
+              alert(`正文已写入 [${scope.shortLabel}]。还有 ${pending} 项附件待下载或回填。\n${renderError || '请查看空间目录下的「附件校验报告.md」。'}`);
+            }
+          } else if (force) {
+            alert(`当前对话已在 [${scope.shortLabel}] 备份中，内容相同。`);
+          }
+        }
+        return;
+      }
+      if (pending || renderError) {
+        unchangedRetries = 0;
+        lastSavedSig = signature;
+        showHudCapsule('warn', 'VAULT // PARTIAL', `正文已保存 · ${pending} 项附件待核对`, 4800);
+        if (force) {
+          alert(`正文已写入 [${scope.shortLabel}]。还有 ${pending} 项附件待下载或回填。\n${renderError || '请查看空间目录下的「附件校验报告.md」。'}`);
         }
         return;
       }
 
       unchangedRetries = 0;
       lastSavedSig = signature;
-      const { pending, renderError } = await finishAssets(new Set([id]), headers, undefined, undefined, new Set(), scope);
       if (result === 'written') {
         const latestInfo = await serverRequest('GET', '/health', null, scope).catch(() => null);
         const totalNow = latestInfo?.conversations ?? (entry == null ? (cachedTotalConvs || 0) + 1 : cachedTotalConvs);
@@ -1809,13 +1911,7 @@
         const shortTitle = (document.title || '当前对话').replace(/\s*[-|]\s*ChatGPT\s*$/i, '').trim().slice(0, 14);
         showHudCapsule('saved', 'VAULT // SAVED', `[${scope.workspaceLabel}] 《${shortTitle || '新对话'}》· ${totalNow} 篇`, 2800);
       }
-      if (force) {
-        if (pending || renderError) {
-          alert(`正文已写入 [${scope.shortLabel}]。还有 ${pending} 项附件待下载或回填。${renderError || '下次同步将重试。'}`);
-        } else {
-          alert(`✅ 当前对话及附件已写入 [${scope.shortLabel}] 本地备份。`);
-        }
-      }
+      if (force) alert(`✅ 当前对话及附件已写入 [${scope.shortLabel}] 本地备份。`);
     } catch (error) {
       if (force) alert('保存失败：' + error.message);
       else console.warn('[ChatGPT落盘备份] 自动保存失败', error);
@@ -1866,6 +1962,7 @@
 
       showHudCapsule('info', 'VAULT // SYNCING', `[${scope.workspaceLabel}] 发现 ${toSync.length} 条新变动...`, 5000);
       let wroteCount = 0;
+      let pendingCount = 0;
       let latestTitle = '';
       for (const item of toSync.slice(0, 4)) {
         const oldKeys = oldTaskKeysByConversation(new Set([item.id]), scope.scopeKey).get(item.id);
@@ -1874,9 +1971,12 @@
           wroteCount++;
           latestTitle = (item.title || '新对话').slice(0, 14);
         }
-        await finishAssets(new Set([item.id]), headers, undefined, undefined, new Set(), scope);
+        const result = await finishAssets(new Set([item.id]), headers, undefined, undefined, new Set(), scope);
+        pendingCount += result.pending || (result.renderError ? 1 : 0);
       }
-      if (wroteCount > 0) {
+      if (pendingCount) {
+        showHudCapsule('warn', 'VAULT // PARTIAL', `正文已保存 · ${pendingCount} 项附件待核对`, 4800);
+      } else if (wroteCount > 0) {
         const info = await serverRequest('GET', '/health', null, scope).catch(() => null);
         cachedTotalConvs = info?.conversations ?? cachedTotalConvs;
         showHudCapsule(
@@ -1987,11 +2087,87 @@
 
   initWatcher();
 
+  function verificationSummary(result) {
+    return `已核验 ${result.verified} 个文件，含 ${result.baselined} 个首次建立本机基准的旧文件。\n` +
+      `异常 ${result.issues} 项，无法读取的会话 ${result.unreadable} 个。\n报告位置\n${result.report}`;
+  }
+
+  async function verifyWorkspaceAssets() {
+    const headers = await buildApiHeaders();
+    const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
+    if (isSyncing || radarRunning || savingCurrent || !tryAcquireLock(scope)) {
+      alert('另一个同步任务正在运行，请稍后重试。');
+      return;
+    }
+    isSyncing = true;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const progress = createProgressToast(() => controller.abort());
+    const update = text => progress.update(text);
+    try {
+      update(`[${scope.shortLabel}] 正在校验本地文件的 SHA-256…`);
+      const result = await serverRequest('POST', '/verify-assets', {}, scope);
+      signal.throwIfAborted();
+      const repair = Object.entries(result.repairKeys);
+      const summary = verificationSummary(result);
+      if (!repair.length) {
+        alert(summary);
+        return;
+      }
+      if (!confirm(summary + `\n\n是否尝试修复 ${repair.length} 条会话的附件？必要时会重新获取这些会话与附件。超限文件将跳过。`)) return;
+      await readDiskStatus(scope);
+      for (const [i, [id, keys]] of repair.entries()) {
+        signal.throwIfAborted();
+        if (scope.scopeKey !== activeScopeKey) throw new Error('工作空间已切换，已停止修复。');
+        update(`修复附件 ${i + 1}/${repair.length}`);
+        const ids = new Set([id]);
+        const queued = new Set(pendingTasks(ids, scope.scopeKey)
+          .filter(({ task }) => task.contentRevision === CONTENT_REVISION).map(({ task }) => task.keyId));
+        const needed = keys.filter(key => !knownAssets.has(key) && !queued.has(key));
+        if (needed.length) {
+          // Repair only files referenced by the archived version. Never replace the transcript.
+          const response = await apiFetchWithRetry('/backend-api/conversation/' + encodeURIComponent(id), headers, undefined, signal);
+          if (response.ok) {
+            const queue = new Map();
+            parseConversationFast(id, await response.json(), '', queue);
+            for (const key of needed) {
+              const task = queue.get(key);
+              if (task) GM_setValue(TASK_PREFIX + id + '/' + key, {
+                ...task, scopeKey: scope.scopeKey, contentRevision: CONTENT_REVISION,
+              });
+            }
+          }
+        }
+        await finishAssets(ids, headers, update, signal, new Set(), scope, new Set(keys));
+        await serverRequest('POST', '/rerender', { conversationIds: [id] }, scope);
+        if (i + 1 < repair.length) await pause(jitter(), signal);
+      }
+      update('正在重新核验修复结果…');
+      alert(verificationSummary(await serverRequest('POST', '/verify-assets', {}, scope)));
+    } finally {
+      progress.done(signal.aborted ? '已停止。' : '校验任务结束。', 1800);
+      isSyncing = false;
+      releaseLock();
+      if (saveAfterSync) {
+        saveAfterSync = false;
+        scheduleSave(2000);
+      }
+    }
+  }
+
   // ==================== 篡改猴菜单 ====================
+
+  GM_registerMenuCommand('🔎 校验当前空间附件并查看失败清单', () =>
+    verifyWorkspaceAssets().catch(error => {
+      if (error.name !== 'AbortError') alert('附件校验未完成：' + error.message);
+    })
+  );
 
   GM_registerMenuCommand('🛡️ 继续备份：只补当前空间缺少的会话', () => syncAllToDisk(false, false));
 
   GM_registerMenuCommand('🔄 同步当前空间新增及已更新的会话', () => syncAllToDisk(true, false));
+
+  GM_registerMenuCommand('🌿 补录当前空间旧备份的原始 JSON 和分支', () => syncAllToDisk(false, false, true));
 
   GM_registerMenuCommand('💾 立即保存当前对话到当前空间', () => saveCurrentConversationToDisk(true));
 
@@ -2001,7 +2177,7 @@
       const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
       const info = await serverRequest('GET', '/health', null, scope);
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.5.1 / 服务 v${info.version || '?'})\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.6.0 / 服务 v${info.version || '?'})\n\n` +
         `👤 当前账号：${scope.accountLabel}\n` +
         `🏢 当前空间：${scope.workspaceLabel}\n` +
         `📁 当前空间目录：\n${info.backupDir}\n\n` +
