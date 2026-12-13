@@ -136,6 +136,7 @@ def _embed(model, texts):
 class _Doc:
     meta: dict
     text: str
+    base: str
     embeddings: list = field(default_factory=list, compare=False)
 
     @cached_property
@@ -254,8 +255,42 @@ def _document(path, space):
         and isinstance(m.get("content"), str)
     )
     meta = {k: str(data.get(k) or "") for k in ("id", "title", "project", "updatedAt")}
-    html = Path(space["relDir"]) / "html" / (path.stem + ".html")
-    return _Doc({**space, **meta, "htmlPath": html.as_posix()}, text)
+    return _Doc({**space, **meta}, text, path.stem)
+
+
+def _component(name):
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and not re.search(r"[/\\:\x00-\x1f]", name))
+
+
+def _html_path(root, doc, entry):
+    """Use only a validated, single project folder. Never take a filename from the index."""
+    folder = root / doc.meta["relDir"] / "html"
+    filename = doc.base + ".html"
+    flat = folder / filename
+    if not _component(doc.base) or folder.is_symlink():
+        return ""
+    indexed = isinstance(entry, dict) and entry.get("baseName") == doc.base
+    project = entry.get("htmlFolder") if indexed else None
+    if _component(project):
+        nested = folder / project / filename
+        if not nested.parent.is_symlink() and not nested.is_symlink():
+            if nested.is_file() or (not flat.is_symlink() and not flat.exists()):
+                return nested.relative_to(root).as_posix()
+    if flat.is_symlink():
+        return ""
+    # Older archives are flat. A copied project archive may lack its hidden
+    # index, so only inspect direct children when the flat page is absent.
+    if project is None and doc.meta["project"] and not flat.exists() and folder.is_dir():
+        matches = []
+        for child in folder.iterdir():
+            if _component(child.name) and not child.is_symlink() and child.is_dir():
+                page = child / filename
+                if not page.is_symlink() and page.is_file():
+                    matches.append(page)
+        if len(matches) == 1:
+            return matches[0].relative_to(root).as_posix()
+    return flat.relative_to(root).as_posix()
 
 
 def _snippet(doc, term):
@@ -283,6 +318,7 @@ class BackupSearch:
         self.root = Path(root).expanduser().resolve()
         self.allowed_scope = allowed_scope
         self._cache = {}
+        self._layouts = {}
         self._lock = RLock()
         self._scoring = RLock()
         self.model = os.getenv("CGPT_EMBED_MODEL", "").strip()
@@ -338,10 +374,32 @@ class BackupSearch:
         available = self.spaces()
         active = {tuple(s.items()) for s in available}
         self._cache = {k: v for k, v in self._cache.items() if k in active}
+        dirs = {s["relDir"] for s in available}
+        self._layouts = {k: v for k, v in self._layouts.items() if k in dirs}
         chosen = [s for s in available if scope is None or scope == s["scopeKey"]]
         if scope is not None and len(chosen) != 1:
             raise ValueError("工作空间不存在、标识不唯一或超出允许范围")
         return [self._load(s) for s in chosen]
+
+    def _metadata(self, doc):
+        # Layout can change without any edit to the searchable JSON. Refresh
+        # only the workspace index, retaining the text and embedding caches.
+        rel = doc.meta["relDir"]
+        path = self.root / rel / ".index.json"
+        with self._lock:
+            try:
+                stat = path.lstat()
+                stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            except OSError:
+                stamp = None
+            if rel not in self._layouts or self._layouts[rel][0] != stamp:
+                self._layouts[rel] = (stamp, _object(path) if stamp else {})
+            entry = self._layouts[rel][1].get(doc.meta["id"])
+            try:
+                html = _html_path(self.root, doc, entry)
+            except (OSError, ValueError):
+                html = ""  # An unreadable HTML view must not hide the searchable text.
+            return {**doc.meta, "htmlPath": html}
 
     def search(self, query, mode="fulltext", scope=None, limit=20):
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 512:
@@ -382,7 +440,7 @@ class BackupSearch:
                     if score:
                         hits.append((score, doc, matched))
         hits.sort(key=lambda h: (h[0], h[1].meta["updatedAt"], h[1].meta["id"]), reverse=True)
-        return [{**doc.meta, "score": round(score, 5), "snippet": _snippet(doc, t)}
+        return [{**self._metadata(doc), "score": round(score, 5), "snippet": _snippet(doc, t)}
                 for score, doc, t in hits[:limit]]
 
     def read_conversation(self, id, scope, offset=0, limit=12000):
@@ -396,6 +454,6 @@ class BackupSearch:
                 if doc.meta["id"] == id:
                     total = len(doc.text)
                     end = offset + limit
-                    return {**doc.meta, "text": doc.text[offset:end], "total": total,
+                    return {**self._metadata(doc), "text": doc.text[offset:end], "total": total,
                             "nextOffset": end if end < total else None}
         raise ValueError("找不到该对话")

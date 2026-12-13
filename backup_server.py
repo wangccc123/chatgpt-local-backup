@@ -8,15 +8,18 @@ ChatGPT 本地实时备份接收服务（仅监听 127.0.0.1，完全本地离�
 
 from __future__ import annotations
 
-import html
 import filecmp
+import hashlib
+import html
 import io
 import json
 import mimetypes
 import os
 import re
 import shutil
+import unicodedata
 import zipfile
+from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -36,7 +39,7 @@ VIEW_ALLOWED_EXTS = {
     ".svg", ".pdf", ".txt", ".csv", ".zip", ".docx", ".xlsx", ".pptx",
 }
 
-SERVER_VERSION = "6.6.0"
+SERVER_VERSION = "6.6.2"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("CGPT_BACKUP_PORT", "18765"))
 BACKUP_DIR = Path(
@@ -802,7 +805,7 @@ def restore_raw(s: str) -> str:
     )
 
 
-def render_chatgpt_html(conv: dict, messages: list) -> str:
+def render_chatgpt_html(conv: dict, messages: list, html_folder="") -> str:
     title = conv.get("title") or "Untitled"
     updated = (conv.get("updatedAt") or "")[:19].replace("T", " ")
     url = conv.get("url") or ""
@@ -810,6 +813,9 @@ def render_chatgpt_html(conv: dict, messages: list) -> str:
     chat_blocks = []
     for m in messages:
         body_html = md_to_rich_html(m["content"])
+        if html_folder:
+            # Only generated links move a level deeper. Preserve quoted paths in prose and code.
+            body_html = re.sub(r'(<(?:a href|img src)=")\.\./assets/', r'\g<1>../../assets/', body_html)
         if m["role"] == "user":
             chat_blocks.append(
                 f'<div class="turn user-turn">'
@@ -1071,7 +1077,7 @@ def render_chatgpt_html(conv: dict, messages: list) -> str:
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <a class="back-btn" href="../index.html">← 全部对话</a>
+      <a class="back-btn" href="{'../../' if html_folder else '../'}index.html">← 全部对话</a>
       <div class="top-title" title="{html.escape(title)}">{html.escape(title)}</div>
     </div>
     <div class="topbar-right">
@@ -1129,6 +1135,17 @@ def rebuild_space_index_html(space: SpacePaths, index: dict, target_html: Path |
         reverse=True,
     )
     rows = []
+    folders = Counter(item.get("htmlFolder") or "" for item in items)
+    project_filter = ""
+    if any(folders):
+        options = ['<option value="">全部项目与普通会话</option>']
+        if folders[""]:
+            options.append(f'<option value="/">普通会话（{folders[""]}）</option>')
+        for folder in sorted(filter(None, folders), key=str.casefold):
+            label = html.escape(folder)
+            options.append(f'<option value="{label}">{label}（{folders[folder]}）</option>')
+        project_filter = (f'<select id="project" aria-label="按项目筛选" onchange="filterRows()">'
+                          f'{"".join(options)}</select>')
     for item in items:
         title = html.escape(item.get("title") or "Untitled")
         proj = html.escape(item.get("project") or "")
@@ -1143,10 +1160,12 @@ def rebuild_space_index_html(space: SpacePaths, index: dict, target_html: Path |
             extra += f' · <a class="act-sub" href="raw/{archive.key}.json">原始 JSON</a>'
         if item.get("hasHistory"):
             extra += f' · <a class="act-sub" href="history/{archive.key}/index.html">历史版本</a>'
-        html_rel = f"html/{base}.html"
+        folder = item.get("htmlFolder") or ""
+        subdir = quote(folder, safe="") + "/" if folder else ""
+        html_rel = f"html/{subdir}{base}.html"
         md_rel = f"markdown/{base}.md"
         rows.append(
-            f'<tr data-title="{(title + " " + proj).lower()}">'
+            f'<tr data-title="{(title + " " + proj).lower()}" data-folder="{html.escape(folder or "/")}">'
             f'<td><a class="title" href="{html_rel}">{title}</a>{proj_badge}</td>'
             f'<td><span class="cnt">{count} 条</span></td>'
             f'<td class="date">{updated}</td>'
@@ -1195,6 +1214,9 @@ def rebuild_space_index_html(space: SpacePaths, index: dict, target_html: Path |
   .meta {{ color: #6b7280; font-size: 13px; margin-bottom: 18px; }}
   #search {{ width: 100%; box-sizing: border-box; padding: 11px 16px; font-size: 14.5px; border: 1px solid #e5e7eb; border-radius: 12px; margin-bottom: 18px; background: #fff; outline: none; }}
   #search:focus {{ border-color: #10a37f; box-shadow: 0 0 0 3px rgba(16,163,127,0.12); }}
+  .filters {{ display:flex; gap:10px; flex-wrap:wrap; margin-bottom:18px; }}
+  .filters #search {{ flex:1 1 240px; margin:0; }}
+  #project {{ max-width:100%; border:1px solid #e5e7eb; border-radius:12px; padding:10px; background:white; font:inherit; }}
   table {{ width: 100%; border-collapse: collapse; background: #fff; border-radius: 14px; overflow: hidden; border: 1px solid #e5e7eb; }}
   th, td {{ padding: 13px 16px; border-bottom: 1px solid #f3f4f6; text-align: left; font-size: 14px; }}
   th {{ background: #f9fafb; font-weight: 600; color: #6b7280; font-size: 12.5px; }}
@@ -1214,16 +1236,20 @@ def rebuild_space_index_html(space: SpacePaths, index: dict, target_html: Path |
   <div class="meta">已备份对话：<b>{len(items)}</b> 个 ｜ 已缓存图片/附件：<b>{asset_count}</b> 个 ｜ 最近更新：{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</div>
   <p><a class="act" href="http://{HOST}:{PORT}/search#scope={quote(space.scope_key, safe='')}">全文与语义搜索（需启动本机服务）</a>
   {' · <a class="act-sub" href="附件校验报告.md">附件校验报告</a>' if (space.root / '附件校验报告.md').is_file() else ''}</p>
-  <input id="search" type="text" placeholder="🔍 输入标题关键词搜索历史对话..." oninput="filterRows(this.value)" />
+  <div class="filters">{project_filter}
+    <input id="search" type="search" aria-label="搜索标题或项目" placeholder="搜索标题或项目…" oninput="filterRows()" />
+  </div>
   <table>
     <thead><tr><th>对话标题</th><th>消息数</th><th>更新时间</th><th>操作</th></tr></thead>
     <tbody id="tbody">{''.join(rows)}</tbody>
   </table>
   <script>
-    function filterRows(q) {{
-      q = (q || '').trim().toLowerCase();
+    function filterRows() {{
+      const q = document.getElementById('search').value.trim().toLowerCase();
+      const folder = document.getElementById('project')?.value;
       document.querySelectorAll('#tbody tr').forEach(tr => {{
-        tr.style.display = !q || tr.dataset.title.includes(q) ? '' : 'none';
+        const match = (!folder || folder === tr.dataset.folder) && tr.dataset.title.includes(q);
+        tr.style.display = match ? '' : 'none';
       }});
     }}
   </script>
@@ -1415,6 +1441,8 @@ def try_claim_legacy_root(space: SpacePaths, sample_ids: list[str]) -> dict:
             if base and Path(base).name == base:
                 for folder, suffix in (("json", ".json"), ("markdown", ".md"), ("html", ".html")):
                     older = BACKUP_DIR / folder / (base + suffix)
+                    if folder == "html":
+                        older = html_path(legacy_space(), base, legacy_idx[cid].get("htmlFolder") or "")
                     if older.is_file():
                         (conflicts / folder).mkdir(parents=True, exist_ok=True)
                         shutil.move(str(older), str(conflicts / folder / older.name))
@@ -1439,6 +1467,8 @@ def try_claim_legacy_root(space: SpacePaths, sample_ids: list[str]) -> dict:
         LEGACY_INDEX_JSON.unlink(missing_ok=True)
         LEGACY_INDEX_HTML.unlink(missing_ok=True)
 
+        organize_project_html(space)
+        merged = load_index(space)
         _persist_space_metadata(space, merged)
         rebuild_space_index_html(space, merged)
         rebuild_root_portal_html()
@@ -1538,9 +1568,17 @@ def reclaim_conversations_from_sibling_spaces(dst_space: SpacePaths, conversatio
                             moved_assets.update(_collect_doc_asset_filenames(doc, src_amap))
                         except Exception:
                             pass
+                    subdir = entry.get("htmlFolder") or ""
+                    src_page = html_path(src_space, base, subdir)
+                    dst_page = html_path(dst_space, base, subdir)
+                    if src_page.is_file():
+                        dst_page.parent.mkdir(exist_ok=True)
+                        if not dst_page.exists():
+                            shutil.move(str(src_page), str(dst_page))
+                        if dst_page.is_file() and (not src_page.exists() or filecmp.cmp(src_page, dst_page, shallow=False)):
+                            _remove_old_page(src_space, src_page)
                     for src_sub, dst_sub, ext in (
                         (src_space.json_dir, dst_space.json_dir, ".json"),
-                        (src_space.html_dir, dst_space.html_dir, ".html"),
                         (src_space.md_dir, dst_space.md_dir, ".md"),
                     ):
                         sfile = src_sub / f"{base}{ext}"
@@ -1596,6 +1634,8 @@ def reclaim_conversations_from_sibling_spaces(dst_space: SpacePaths, conversatio
 
         if dst_dirty:
             save_index(dst_space, dst_idx)
+            organize_project_html(dst_space)
+            dst_idx = load_index(dst_space)
             _persist_space_metadata(dst_space, dst_idx)
             rebuild_space_index_html(dst_space, dst_idx)
             rebuild_root_portal_html()
@@ -1623,18 +1663,196 @@ def resolve_message_assets(messages, amap):
     return changed
 
 
-def write_exports(space: SpacePaths, base, doc):
+def project_fields(source, previous=None):
+    """Absence from a partial listing is not evidence that a chat left its project."""
+    if source.get("projectRemoved") is True:
+        return "", ""
+    previous = previous or {}
+    name = str(source.get("project") or "").strip()
+    pid = str(source.get("projectId") or "").strip()
+    old_name = str(previous.get("project") or "").strip()
+    old_pid = str(previous.get("projectId") or "").strip()
+    if not name and not (pid and old_pid and pid != old_pid):
+        name = old_name
+    if not pid and name == old_name:
+        pid = old_pid
+    return name, pid
+
+
+def _folder_key(name):
+    # Finder commonly treats case and canonical Unicode equivalents as the same path.
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _safe_folder(name):
+    return (isinstance(name, str) and not name.startswith(".") and
+            not re.search(r'[\\/:*?"<>|\x00-\x1f]', name) and name == name.strip(" ."))
+
+
+class ProjectFolders:
+    """Allocate one readable, stable directory per distinct project in a workspace."""
+
+    def __init__(self, space, index):
+        self.root = space.html_dir
+        self.used = {}
+        self.assigned = {}
+        for entry in index.values():
+            folder = entry.get("htmlFolder")
+            if folder and _safe_folder(folder):
+                self._reserve(folder, project_fields(entry))
+
+    def _reserve(self, folder, owner):
+        key = _folder_key(folder)
+        other = self.used.get(key)
+        if other and other != owner and not (owner[1] and other[1] == owner[1]):
+            # Adopt the name-only folder from pre-6.6.2 backups on the first ID match.
+            if other[0] != owner[0] or (other[1] and owner[1]):
+                return False
+        if not other or owner[1]:
+            self.used[key] = owner
+        self.assigned[owner] = folder
+        return True
+
+    def choose(self, name, pid):
+        if not name and not pid:
+            return ""
+        owner = (name, pid)
+        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name or pid)[:48].strip(" .") or "未命名项目"
+        if re.fullmatch(r"(?i:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", stem):
+            stem = "_" + stem
+        first = self.assigned.get(owner, stem)
+        for number in range(100):
+            if number:
+                tag = hashlib.sha256(f"{pid or name}:{number}".encode()).hexdigest()[:8]
+                folder = f"{stem}_{tag}"
+            else:
+                folder = first
+            directory = self.root / folder
+            if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+                continue
+            if self._reserve(folder, owner):
+                return folder
+        raise ValueError("找不到可用的项目目录")
+
+
+def html_path(space, base, folder=""):
+    if not base or Path(base).name != base or not _safe_folder(folder):
+        raise ValueError("无效的会话页面路径")
+    parent = space.html_dir / folder
+    if space.html_dir.is_symlink() or parent.is_symlink():
+        raise ValueError("项目目录不能是符号链接")
+    return parent / (base + ".html")
+
+
+def _remove_old_page(space, path):
+    path.unlink(missing_ok=True)
+    if path.parent != space.html_dir:
+        try:
+            path.parent.rmdir()  # Only remove an empty project folder.
+        except OSError:
+            pass
+
+
+def _recover_view_index(space):
+    """Recover display metadata when an older ZIP omitted the hidden index."""
+    index = {}
+    for path in sorted(space.json_dir.glob("*.json")):
+        if path.is_symlink():
+            continue
+        try:
+            doc = json.loads(path.read_bytes())
+            cid = doc["id"]
+            if not isinstance(cid, str) or not cid or not isinstance(doc.get("messages"), list):
+                continue
+            archive = Archive(space.root, cid)
+            index[cid] = {key: doc.get(key) for key in
+                          ("id", "title", "project", "projectId", "updatedAt", "remoteUpdateTime")}
+            index[cid].update(baseName=path.stem, messageCount=len(doc["messages"]),
+                              hasRaw=archive.raw.is_file() and archive.branches.is_file(),
+                              hasHistory=(archive.history / "index.html").is_file())
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return index
+
+
+def organize_project_html(space: SpacePaths, *, renamed=None):
+    """Update only locally derived HTML and its index. Keep the flat pages until publication."""
+    with CONVERSATION_WRITE_LOCK:
+        recovered = not space.index_json.exists()
+        index = _recover_view_index(space) if recovered else load_index(space)
+        if not index:
+            return 0
+        folders = ProjectFolders(space, index)
+        obsolete = []
+        changed = 0
+        for cid, entry in index.items():
+            if renamed and entry.get("projectId") != renamed[0]:
+                continue
+            base = entry.get("baseName")
+            if not base or Path(base).name != base:
+                continue
+            try:
+                prior = entry.get("htmlFolder") or ""
+                source = html_path(space, base, prior)
+                name, pid = project_fields(entry)
+                new_label = renamed[1] if renamed else name
+                doc = None
+                if "htmlFolder" not in entry and not name and not pid:
+                    # Some legacy indices contain only the conversation ID and filename.
+                    doc = json.loads((space.json_dir / (base + ".json")).read_bytes())
+                    if doc.get("id") != cid:
+                        continue
+                    name, pid = project_fields(doc)
+                    new_label = name
+                folder = folders.choose(new_label, pid)
+                if name == new_label and entry.get("htmlFolder") == folder and source.is_file():
+                    continue
+                dest = html_path(space, base, folder)
+                if prior != folder or not dest.is_file() or name != new_label:
+                    if doc is None:
+                        doc = json.loads((space.json_dir / (base + ".json")).read_bytes())
+                    if doc.get("id") != cid or not isinstance(doc.get("messages"), list):
+                        continue
+                    page = render_chatgpt_html(doc, doc["messages"], folder)
+                    if dest.exists():
+                        if dest.is_symlink() or (source.is_file() and not source.samefile(dest)
+                                                and dest.read_bytes() != page.encode()):
+                            raise ValueError("目标目录已有同名文件，保留原页面")
+                    else:
+                        atomic_write(dest, page)
+                    if name != new_label:
+                        # Only the label in the searchable copy changes. Never edit the raw response.
+                        doc["project"] = new_label
+                        atomic_write(space.json_dir / (base + ".json"),
+                                     json.dumps(doc, ensure_ascii=False, indent=2))
+                    if source.is_file() and not source.samefile(dest):
+                        obsolete.append(source)
+                entry.update(project=new_label, projectId=pid, htmlFolder=folder)
+                changed += 1
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                print(f"[项目整理] 跳过会话 {cid}，原文件保留：{exc}")
+        if changed or recovered:
+            save_index(space, index)
+        if changed or recovered or not space.index_html.is_file():
+            target = LEGACY_INDEX_HTML if space.is_legacy and load_spaces_registry() else None
+            rebuild_space_index_html(space, index, target_html=target)
+        for path in obsolete:
+            _remove_old_page(space, path)
+        return changed
+
+
+def write_exports(space: SpacePaths, base, doc, html_folder=""):
     ensure_space_dirs(space)
     messages = doc["messages"]
+    page = html_path(space, base, html_folder)
+    page.parent.mkdir(exist_ok=True)
     # JSON 最后提交，若视图写到一半中断，下一次回填可用原 JSON 重试。
     for path, data in (
         (space.md_dir / f"{base}.md", render_markdown(doc, messages)),
-        (space.html_dir / f"{base}.html", render_chatgpt_html(doc, messages)),
+        (page, render_chatgpt_html(doc, messages, html_folder)),
         (space.json_dir / f"{base}.json", json.dumps(doc, ensure_ascii=False, indent=2)),
     ):
-        temp = path.with_suffix(path.suffix + ".tmp")
-        temp.write_text(data, encoding="utf-8")
-        temp.replace(path)
+        atomic_write(path, data)
 
 
 def write_conversation_files(space: SpacePaths, body: dict, index: dict, incoming=False):
@@ -1648,6 +1866,11 @@ def write_conversation_files(space: SpacePaths, body: dict, index: dict, incomin
 
     old_meta = index.get(cid)
     old_base = (old_meta or {}).get("baseName")
+    name, pid = project_fields(body, old_meta)
+    if pid and not str(body.get("project") or "").strip():
+        name = next((row["project"] for row in index.values()
+                     if row.get("projectId") == pid and row.get("project")), name)
+    folder = ProjectFolders(space, index).choose(name, pid) if name or pid else ""
     if old_base and Path(old_base).name != old_base:
         raise ValueError("无效的历史记录路径")
     if any(k != cid and v.get("baseName") == base_name for k, v in index.items()):
@@ -1658,26 +1881,34 @@ def write_conversation_files(space: SpacePaths, body: dict, index: dict, incomin
     resolve_message_assets(asset_messages(body), amap)
     clean_messages = filter_messages(raw_messages)
 
-    conv_json = {k: v for k, v in body.items() if k not in ("markdown", "html", "scope", "rawConversation")}
+    conv_json = {k: v for k, v in body.items()
+                 if k not in ("markdown", "html", "scope", "rawConversation", "projectRemoved", "htmlFolder")}
+    if name or "project" in conv_json:
+        conv_json["project"] = name
+    if pid or "projectId" in conv_json:
+        conv_json["projectId"] = pid
     conv_json.update(id=cid, title=title)
     conv_json["messages"] = clean_messages
     conv_json["messageCount"] = len(clean_messages)
     archive = Archive(space.root, cid)
     # Only incoming writes create snapshots. Local asset repairs and re-rendering
     # cannot replace the original response or create spurious versions.
-    exports = (space.md_dir / f"{base_name}.md", space.html_dir / f"{base_name}.html",
+    exports = (space.md_dir / f"{base_name}.md", html_path(space, base_name, folder),
                space.json_dir / f"{base_name}.json")
     with archive.transaction(*exports) if incoming else nullcontext():
         if incoming:
             previous = space.json_dir / f"{old_base}.json" if old_base else None
             changed = archive.update(previous, conv_json, body.get("rawConversation"), amap=amap)
-            if not changed and old_base == base_name and all(path.is_file() for path in exports):
+            if (not changed and old_base == base_name and old_meta.get("htmlFolder") == folder
+                    and all(path.is_file() for path in exports)):
                 return None
-        write_exports(space, base_name, conv_json)
+        write_exports(space, base_name, conv_json, folder)
         index[cid] = {
             "id": cid,
             "title": title,
-            "project": body.get("project") or (old_meta.get("project") if old_meta else "") or "",
+            "project": name,
+            "projectId": pid,
+            "htmlFolder": folder,
             "baseName": base_name,
             "updatedAt": updated_at,
             "remoteUpdateTime": body.get("remoteUpdateTime"),
@@ -1742,13 +1973,25 @@ def commit_conversation(space: SpacePaths, body, cid):
         base = write_conversation_files(space, body, index, incoming=True)
         if base is None:
             return {"ok": True, "written": False, "unchanged": True, "writeRevision": existing.get("writeRevision")}
-        old_base = existing.get("baseName")
-        if old_base and old_base != base and not any(v.get("baseName") == old_base for v in index.values()):
-            for folder, ext in ((space.html_dir, ".html"), (space.md_dir, ".md"), (space.json_dir, ".json")):
-                (folder / f"{old_base}{ext}").unlink(missing_ok=True)
+        name, pid = project_fields(index[cid])
+        if name and pid and any(row.get("projectId") == pid and row.get("project") != name
+                                for row in index.values()):
+            organize_project_html(space, renamed=(pid, name))
+            index = load_index(space)
         _persist_space_metadata(space, index)
         rebuild_space_index_html(space, index)
         rebuild_root_portal_html()
+        old_base = existing.get("baseName")
+        old_folder = existing.get("htmlFolder") or ""
+        folder = index[cid]["htmlFolder"]
+        if old_base and (old_base != base or old_folder != folder):
+            old_page = html_path(space, old_base, old_folder)
+            new_page = html_path(space, base, folder)
+            if not old_page.exists() or not old_page.samefile(new_page):
+                _remove_old_page(space, old_page)
+        if old_base and old_base != base and not any(v.get("baseName") == old_base for v in index.values()):
+            for folder, ext in ((space.md_dir, ".md"), (space.json_dir, ".json")):
+                (folder / f"{old_base}{ext}").unlink(missing_ok=True)
         return {"ok": True, "written": True, "baseName": base, "writeRevision": index[cid]["writeRevision"], "relDir": space.rel_dir}
 
 
@@ -1774,7 +2017,7 @@ def local_attachment_operation(space: SpacePaths, ids, requested=None):
                     references[cid] = [k for k in requested[cid] if k in recorded]
                 else:
                     if resolve_message_assets(messages, amap):
-                        write_exports(space, base, doc)
+                        write_exports(space, base, doc, index[cid].get("htmlFolder") or "")
                         rewritten += 1
                     archive = Archive(space.root, cid)
                     if archive.raw.is_file() and amap:
@@ -1969,6 +2212,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                 cid: {
                     "remoteUpdateTime": meta.get("remoteUpdateTime"),
                     "project": meta.get("project") or "",
+                    "projectId": meta.get("projectId") or "",
                     "writeRevision": meta.get("writeRevision"),
                     "hasRaw": has_raw(cid, meta),
                 }
@@ -2008,6 +2252,7 @@ class BackupHandler(BaseHTTPRequestHandler):
 
         if route == "/rerender":
             space = resolve_space(scope_dict, create=False)
+            organize_project_html(space)
             n = local_attachment_operation(space, None)["rerendered"]
             self._send_json(200, {"ok": True, "rerendered": n})
             return
@@ -2164,46 +2409,33 @@ class BackupHandler(BaseHTTPRequestHandler):
         pass
 
 
-def refresh_existing_space_indexes(registry: dict) -> None:
-    """升级后为所有已有空间补上搜索入口，无需等待新会话写入。"""
-    for sc_key, meta in registry.items():
-        rel_dir = str(meta.get("relDir") or "").strip()
-        if not rel_dir:
-            continue
-        sp_root = BACKUP_DIR / rel_dir
-        if not _is_within_backup_dir(sp_root) or not sp_root.is_dir():
-            continue
-        sp = SpacePaths(
-            root=sp_root,
-            rel_dir=rel_dir,
-            scope_key=sc_key,
-            account_id=str(meta.get("accountId") or ""),
-            account_label=str(meta.get("accountLabel") or ""),
-            workspace_id=str(meta.get("workspaceId") or ""),
-            workspace_label=str(meta.get("workspaceLabel") or ""),
-            is_legacy=False,
-        )
-        try:
-            existing_html = sp.index_html.read_text(encoding="utf-8") if sp.index_html.is_file() else ""
-            if "/search#scope=" not in existing_html:
-                rebuild_space_index_html(sp, load_index(sp))
-        except OSError:
-            continue
+def prepare_backup_library() -> None:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    registry = {**discover_spaces_on_disk(), **load_spaces_registry()}
+    if registry:
+        save_spaces_registry(registry)
+        for key, info in registry.items():
+            rel = info.get("relDir") or ""
+            root = BACKUP_DIR / rel
+            if not rel or not _is_within_backup_dir(root) or not root.is_dir():
+                continue
+            space = SpacePaths(root, rel, key, info.get("accountId", ""), info.get("accountLabel") or "",
+                               info.get("workspaceId", ""), info.get("workspaceLabel") or "")
+            organize_project_html(space)
+            try:
+                existing_html = space.index_html.read_text(encoding="utf-8") if space.index_html.is_file() else ""
+                if "/search#scope=" not in existing_html:
+                    rebuild_space_index_html(space, load_index(space))
+            except OSError:
+                pass
+    if has_legacy_root():
+        organize_project_html(legacy_space())
+    if registry:
+        rebuild_root_portal_html()
 
 
 def main() -> None:
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    registry = load_spaces_registry()
-    if registry:
-        save_spaces_registry(registry)
-        refresh_existing_space_indexes(registry)
-        rebuild_root_portal_html()
-    elif has_legacy_root():
-        sp = legacy_space()
-        if not LEGACY_INDEX_JSON.exists() and any(LEGACY_JSON_DIR.glob("*.json")):
-            rerender_all_existing(sp)
-        elif not ROOT_INDEX_HTML.exists():
-            rebuild_space_index_html(sp, load_index(sp), target_html=ROOT_INDEX_HTML)
+    prepare_backup_library()
     server = ThreadingHTTPServer((HOST, PORT), BackupHandler)
     print(f"[ChatGPT 本地备份服务 v{SERVER_VERSION}] 已启动 -> http://{HOST}:{PORT}")
     print(f"[ChatGPT 本地备份服务 v{SERVER_VERSION}] 备份根目录 -> {BACKUP_DIR}")

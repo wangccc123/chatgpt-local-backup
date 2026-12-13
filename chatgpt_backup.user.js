@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 实时落盘本地备份 v6 (融合 pionxzh 5大特性 + 自适应稳速同步)
 // @namespace    local.chatgpt.disk.backup.v4
-// @version      6.6.1
+// @version      6.6.2
 // @downloadURL  http://127.0.0.1:18765/chatgpt_backup.user.js
 // @updateURL    http://127.0.0.1:18765/chatgpt_backup.user.js
 // @description  多账号本地备份、会话原始 JSON 与分支、历史快照、附件完整性校验。
@@ -1203,17 +1203,62 @@
     }
   }
 
-  // 修复 Date.parse 截断毫秒 vs Math.round(sec*1000) 四舍五入相差 1ms 导致约 50% 旧会话反复重拉的问题
-  function needsBackup(item, disk) {
+  // 复用本轮已读取的项目目录，按账号和空间隔离。普通 GPT 的 gizmo_id 不是项目 ID。
+  const projectNamesByScope = new Map();
+  const projectText = value => typeof value === 'string' ? value.trim() : '';
+
+  function projectHint(source, names) {
+    const gizmo = projectText(source?.gizmo_id || source?.gizmo?.id);
+    const projectId = projectText(source?.projectId || source?.project_id || source?.project?.id)
+      || (names?.has(gizmo) || /^g-p-.+/.test(gizmo) ? gizmo : '');
+    const project = projectText(source?.project) || projectText(source?.project_name || source?.projectName ||
+      source?.project?.name || source?.project?.display?.name);
+    return { project, projectId };
+  }
+
+  function storedProject(entry, checkpoint, scopeKey) {
+    // 6.6.0 的 /status 只有名称。仅在同一空间、同一写入版本复用本脚本记录的 ID。
+    const legacy = entry && !Object.hasOwn(entry, 'projectId') && checkpoint?.scopeKey === scopeKey
+      && entry.writeRevision && checkpoint?.writeRevision === entry.writeRevision;
+    const saved = legacy ? checkpoint : entry;
+    return { project: projectText(saved?.project), projectId: projectText(saved?.projectId) };
+  }
+
+  function resolveProject(item, detail, saved, scopeKey) {
+    const names = projectNamesByScope.get(scopeKey);
+    const listed = projectHint(item, names);
+    const info = projectHint(detail, names);
+    const projectId = listed.projectId || info.projectId;
+    // 项目专属列表优先，详情负责补全。新 ID 不能套用另一项目的旧名称。
+    const project = listed.project || (info.projectId && info.projectId !== projectId ? '' : info.project);
+    if (projectId || project) {
+      const compatible = !saved.projectId || saved.projectId === projectId;
+      return {
+        project: project || names?.get(projectId) || (compatible ? saved.project : ''),
+        projectId: projectId || (project === saved.project ? saved.projectId : ''),
+      };
+    }
+    // 必须在普通列表看到本会话，并且完整遍历了原项目及其他项目。详情仍有归属时以上面为准。
+    const checked = item.checkedProjects;
+    if (checked && checked.scopeKey === scopeKey && !detail?.is_archived &&
+        (saved.projectId ? checked.ids.has(saved.projectId) : checked.uniqueNames.has(saved.project))) {
+      return { project: '', projectId: '', projectRemoved: true };
+    }
+    return saved;
+  }
+
+  function needsBackup(item, disk, scope = null) {
     if (!Object.hasOwn(disk, item.id)) return true;
     const checkpoint = GM_getValue(CHECKPOINT_PREFIX + item.id, null);
     const remote = versionTime(item.update_time);
     const entry = disk[item.id];
     const saved = versionTime(entry?.remoteUpdateTime ?? entry) ?? checkpoint?.version;
-    const savedProject = entry?.project ?? checkpoint?.project ?? '';
+    const scopeKey = scope?.scopeKey || activeScopeKey;
+    const prior = storedProject(entry, checkpoint, scopeKey);
+    const next = resolveProject(item, null, prior, scopeKey);
     const verified = checkpoint?.checkedListTime === remote && checkpoint.version === saved;
     const timeChanged = !verified && remote !== null && saved != null && remote > saved;
-    const projectChanged = Boolean(item.project && item.project !== savedProject);
+    const projectChanged = next.project !== prior.project || next.projectId !== prior.projectId;
     return timeChanged || projectChanged;
   }
 
@@ -1249,9 +1294,13 @@
     const rawConversation = await r.text();
     const detail = JSON.parse(rawConversation);
     const queue = new Map();
-    const project = item.project || disk[item.id]?.project || previous?.project || '';
+    const scopeKey = scope?.scopeKey || activeScopeKey;
+    const prior = storedProject(disk[item.id], previous, scopeKey);
+    const { project, projectId, projectRemoved } = resolveProject(item, detail, prior, scopeKey);
     const parsed = parseConversationFast(item.id, detail, project, queue);
     if (!parsed) throw new Error('会话详情中没有可备份的消息');
+    parsed.projectId = projectId;
+    if (projectRemoved) parsed.projectRemoved = true;
     if (parsed.remoteUpdateTime == null && item.update_time != null) parsed.remoteUpdateTime = item.update_time;
     return serializeDiskUpdate(async () => {
       signal?.throwIfAborted();
@@ -1286,7 +1335,7 @@
         if (GM_getValue(key, null)?.contentRevision !== CONTENT_REVISION) GM_deleteValue(key);
       }
       const checkedListTime = versionTime(item.update_time) ?? (latest?.version === version ? latest.checkedListTime : null);
-      GM_setValue(CHECKPOINT_PREFIX + item.id, { version, remoteTime: parsed.remoteUpdateTime, project,
+      GM_setValue(CHECKPOINT_PREFIX + item.id, { version, remoteTime: parsed.remoteUpdateTime, project, projectId, scopeKey,
         checkedListTime, writeRevision: reply.writeRevision ?? null, contentRevision: CONTENT_REVISION });
       return reply.unchanged ? 'unchanged' : 'written';
     });
@@ -1368,9 +1417,12 @@
     return { pending: pendingTasks(visibleIds, scopeKey).length, renderError };
   }
 
-  async function collectAllConversationStubs(headers, setStatus, signal) {
+  async function collectAllConversationStubs(headers, setStatus, signal, scope = null) {
+    const scopeKey = scope?.scopeKey || activeScopeKey;
     const stubs = new Map();
     const issues = [];
+    const projects = new Map();
+    let complete = true;
 
     async function page(url, label) {
       try {
@@ -1386,13 +1438,20 @@
       }
     }
 
-    function add(item, project = '') {
-      if (!item?.id) return;
+    function add(item, project = '', projectId = '', archived = null) {
+      if (!item?.id) {
+        complete = false;
+        return;
+      }
       const old = stubs.get(item.id);
       const newer = (versionTime(item.update_time) ?? -1) >= (versionTime(old?.update_time) ?? -1);
+      const hint = projectHint(item, projects);
       stubs.set(item.id, {
         id: item.id, title: item.title || old?.title || 'Untitled',
-        project: project || old?.project || '',
+        project: project || hint.project || old?.project || '',
+        projectId: projectId || hint.projectId || old?.projectId || '',
+        regular: archived === false || old?.regular || false,
+        archived: Boolean(archived || item.is_archived || old?.archived),
         update_time: newer ? item.update_time : old.update_time,
       });
     }
@@ -1404,7 +1463,7 @@
         const url = '/backend-api/conversations?offset=' + offset + '&limit=100&order=updated' + (archived ? '&is_archived=true' : '');
         const data = await page(url, label);
         if (!data) break;
-        data.items.forEach((item) => add(item));
+        data.items.forEach((item) => add(item, '', '', archived));
         offset += data.items.length;
         setStatus('核对' + label + '：已发现 ' + stubs.size + ' 条，仅检查目录');
         const total = data.total == null ? null : Number(data.total);
@@ -1419,6 +1478,7 @@
 
     async function cursorPages(path, label, collect, firstCursor) {
       let cursor = firstCursor;
+      let received = 0;
       const seen = new Set();
       do {
         const url = new URL(path, location.origin);
@@ -1426,10 +1486,14 @@
         const data = await page(url.pathname + url.search, label);
         if (!data) break;
         data.items.forEach(collect);
+        received += data.items.length;
+        const total = data.total == null ? null : Number(data.total);
+        if (data.has_more === false && total !== null && received < total) complete = false;
         if (data.has_more === false) break;
         const next = data.cursor;
         if (next == null || next === '') {
           if (data.has_more === true) issues.push(label + '缺少下一页游标');
+          if (total !== null ? received < total : data.cursor !== null) complete = false;
           break;
         }
         if (String(next) === String(cursor) || seen.has(String(next))) {
@@ -1442,14 +1506,30 @@
       } while (true);
     }
 
-    const projects = new Map();
     await cursorPages('/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0', '项目列表', (item) => {
       const g = item?.gizmo?.gizmo || item?.gizmo;
-      if (g?.id && g.display?.name) projects.set(g.id, g.display.name);
+      const id = projectText(g?.id);
+      const name = projectText(g?.display?.name);
+      if (id && name) projects.set(id, name);
+      else complete = false;
     });
     for (const [id, title] of projects) {
       await cursorPages('/backend-api/gizmos/' + encodeURIComponent(id) + '/conversations', '项目「' + title + '」',
-        (item) => add(item, title), '0');
+        (item) => add(item, title, id), '0');
+    }
+    projectNamesByScope.set(scopeKey, projects);
+    if (complete && !issues.length && projects.size) {
+      // 旧库只有项目名。同名项目无法确认原归属，保留原目录，等待明确的项目 ID。
+      const uniqueNames = new Set(), seen = new Set();
+      for (const name of projects.values()) {
+        if (seen.has(name)) uniqueNames.delete(name);
+        else uniqueNames.add(name);
+        seen.add(name);
+      }
+      const checked = { scopeKey, ids: projects, uniqueNames };
+      for (const item of stubs.values()) {
+        if (item.regular && !item.archived && !item.projectId && !item.project) item.checkedProjects = checked;
+      }
     }
     return { items: Array.from(stubs.values()), issues };
   }
@@ -1729,7 +1809,7 @@
       let disk = await readDiskStatus(scope, fillRaw);
       cachedTotalConvs = Object.keys(disk).length;
       setStatus(`[${scope.shortLabel}] 硬盘已有 ${cachedTotalConvs} 条会话，正在核对云端目录`);
-      const { items, issues } = await collectAllConversationStubs(headers, setStatus, signal);
+      const { items, issues } = await collectAllConversationStubs(headers, setStatus, signal, scope);
       items.forEach((item) => visibleIds.add(item.id));
       if (legacyPendingFlag && items.length) {
         const migrated = await maybeClaimLegacy(scope, items.slice(0, 30).map((it) => it.id));
@@ -1751,7 +1831,7 @@
       const oldTasks = oldTaskKeysByConversation(visibleIds, scope.scopeKey);
       const changed = items.filter((item) => {
         if (fillRaw) return Object.hasOwn(disk, item.id) && !disk[item.id]?.hasRaw;
-        return includeUpdates ? needsBackup(item, disk) : !Object.hasOwn(disk, item.id);
+        return includeUpdates ? needsBackup(item, disk, scope) : !Object.hasOwn(disk, item.id);
       });
       skipped = items.length - changed.length;
       const pendingBefore = pendingTasks(visibleIds, scope.scopeKey).filter(({ task }) => task.contentRevision === CONTENT_REVISION).length;
@@ -2000,7 +2080,7 @@
           cachedTotalConvs = Object.keys(disk).length;
         }
       }
-      const toSync = items.filter((it) => it?.id && (!Object.hasOwn(disk, it.id) || needsBackup(it, disk)));
+      const toSync = items.filter((it) => it?.id && (!Object.hasOwn(disk, it.id) || needsBackup(it, disk, scope)));
       if (!toSync.length) return;
 
       showHudCapsule('info', 'VAULT // SYNCING', `[${scope.workspaceLabel}] 发现 ${toSync.length} 条新变动...`, 5000);
@@ -2223,7 +2303,7 @@
       const scope = await resolveCurrentScope(headers, { triggerSyncOnSwitch: false });
       const info = await serverRequest('GET', '/health', null, scope);
       alert(
-        `✅ 本机备份服务运行正常！(脚本 v6.6.1 / 服务 v${info.version || '?'})\n\n` +
+        `✅ 本机备份服务运行正常！(脚本 v6.6.2 / 服务 v${info.version || '?'})\n\n` +
         `👤 当前账号：${scope.accountLabel}\n` +
         `🏢 当前空间：${scope.workspaceLabel}\n` +
         `📁 当前空间目录：\n${info.backupDir}\n\n` +

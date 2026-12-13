@@ -102,6 +102,52 @@ class SearchTest(unittest.TestCase):
             self.assertTrue(self.engine.search("新内容"))
             self.assertEqual(3, read.call_count)
 
+    def test_project_layout_refreshes_without_reloading_documents(self):
+        self.add(self.acc, "one", "月球计划", project="探月")
+        self.add(self.acc, "two", "普通会话")
+        html = self.acc / "html"
+        html.mkdir()
+        flat = html / "one.html"
+        flat.touch()
+        index = self.acc / ".index.json"
+        prefix = "alice/个人/html/"
+        with patch.object(backup_search, "_document", wraps=backup_search._document) as read:
+            self.assertEqual(prefix + "one.html", self.engine.search("月球")[0]["htmlPath"])
+            for folder in ("探月_1234", "科研_1234"):
+                (html / folder).mkdir()
+                page = html / folder / "one.html"
+                flat.rename(page)
+                index.write_text(json.dumps({"one": {"baseName": "one", "projectId": "1234",
+                                                      "htmlFolder": folder}}), encoding="utf-8")
+                wanted = prefix + folder + "/one.html"
+                self.assertEqual(wanted, self.engine.search("月球")[0]["htmlPath"])
+                self.assertEqual(wanted, self.engine.read_conversation("one", "A")["htmlPath"])
+                flat = page
+            self.assertEqual(prefix + "two.html", self.engine.search("普通")[0]["htmlPath"])
+            index.unlink()
+            self.assertEqual(wanted, self.engine.search("月球")[0]["htmlPath"])
+            self.assertEqual(2, read.call_count)
+
+    def test_project_layout_rejects_unsafe_paths_and_symlinks(self):
+        self.add(self.acc, "one", "火星计划", project="试验")
+        html = self.acc / "html"
+        html.mkdir()
+        index = self.acc / ".index.json"
+        other = self.other / "html"
+        other.mkdir()
+        (other / "one.html").touch()
+        (html / "linked").symlink_to(other, target_is_directory=True)
+        (html / "project").mkdir()
+        (html / "project" / "one.html").symlink_to(other / "one.html")
+        for folder in ("..", "../其他", "a/b", r"a\b", "/tmp", "linked", "project", 1, None):
+            index.write_text(json.dumps({"one": {"baseName": "one", "htmlFolder": folder}}),
+                             encoding="utf-8")
+            hit, = self.engine.search("火星")
+            self.assertEqual("alice/个人/html/one.html", hit["htmlPath"])
+        index.unlink()
+        (html / "one.html").symlink_to(other / "one.html")
+        self.assertEqual("", self.engine.read_conversation("one", "A")["htmlPath"])
+
     @patch("backup_search.http.client.HTTPConnection")
     def test_optional_vectors_loopback_scope_chunks_and_cache(self, connect):
         self.add(self.acc, "similar", "月" * 1600 + "同一主题")

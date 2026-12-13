@@ -57,7 +57,8 @@ def run(binary):
     data.setUp()
     try:
         data.save(fixtures.conversation(text="[a+b]<img src=x>"))
-        data.save(fixtures.conversation(cid="chat-2", text="Python 代码", title="编程"))
+        data.save(dict(fixtures.conversation(cid="chat-2", text="Python 代码", title="编程"),
+                       project="示例 #1", projectId="g-p-demo"))
         with server.ThreadingHTTPServer(("127.0.0.1", 0), BrowserFixture) as httpd, tempfile.TemporaryDirectory() as d:
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             try:
@@ -73,7 +74,24 @@ def run(binary):
                 branches = browser_dom(data.archive.branches.as_uri())
                 if branches.count("<option ") != 2 or '<article class="assistant">' not in branches:
                     raise AssertionError("Offline branch selector did not render two paths")
-                print("Browser smoke OK: scope, full-text, escaping, highlighting, semantic search, reading, offline branches.")
+                # Exercise the exported workspace page with no network or user session.
+                index = data.space.index_html
+                index.write_text(index.read_text(encoding="utf-8") + """
+                    <script>
+                    const select = document.getElementById('project');
+                    const shown = () => [...document.querySelectorAll('tbody tr')].filter(tr => !tr.hidden && tr.style.display !== 'none');
+                    select.value = '示例 #1';
+                    select.dispatchEvent(new Event('change'));
+                    const ok = shown().length === 1 && shown()[0].querySelector('a').textContent === '编程'
+                      && decodeURIComponent(shown()[0].querySelector('a').pathname).includes('/html/示例 #1/');
+                    select.value = '/';
+                    select.dispatchEvent(new Event('change'));
+                    if (ok && shown().length === 1 && shown()[0].querySelector('a').textContent !== '编程')
+                      document.body.dataset.project = 'passed';
+                    </script>""", encoding="utf-8")
+                if 'data-project="passed"' not in browser_dom(index.as_uri()):
+                    raise AssertionError("Offline project selector or file URL failed")
+                print("Browser smoke OK: search, offline branches, project filtering and file links.")
             finally:
                 httpd.shutdown()
     finally:

@@ -3,12 +3,12 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-10a37f.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20(Zero%20Deps)-3776ab.svg)](backup_server.py)
 [![Tampermonkey](https://img.shields.io/badge/Userscript-Tampermonkey-00485b.svg)](chatgpt_backup.user.js)
-[![v6.6.0](https://img.shields.io/badge/Version-6.6.0-success.svg)](UPGRADE.md)
+[![v6.6.2](https://img.shields.io/badge/Version-6.6.2-success.svg)](UPGRADE.md)
 
 > **ChatGPT 多账号、多工作空间本地存档，支持 Projects、会话原文、分支阅读、版本快照和附件校验。**
 > 浏览器脚本读取当前账号有权访问的会话，由本机 Python 服务按 `backups/<账号>/<空间>/` 分目录保存。使用前请核对适用的服务条款和组织数据政策。
 
-**[v6.6.0 安装、旧库升级和验证指南](UPGRADE.md)** · [本机全文与语义搜索](http://127.0.0.1:18765/search) · [只读 MCP 配置](UPGRADE.md#只读-mcp)
+**[v6.6.2 安装、旧库升级和验证指南](UPGRADE.md)** · [本机全文与语义搜索](http://127.0.0.1:18765/search) · [只读 MCP 配置](UPGRADE.md#只读-mcp)
 
 *English Summary: A zero-dependency localhost Python receiver + Tampermonkey userscript that silently backs up your ChatGPT conversations (across multiple accounts, Personal/Team/Business Workspaces, and Projects) — including images, generated artwork, attachments, and Code Interpreter sandbox files — directly onto your hard drive in real time, cleanly isolated into `backups/<account>/<workspace>/` folders as Markdown, raw JSON, and ChatGPT-styled offline HTML.*
 
@@ -29,6 +29,8 @@
 
 ## 核心特性
 
+- **v6.6.2 项目文件夹**。项目会话保存到 `html/<项目名>/`，普通会话保留在 `html/`。空间首页可按项目筛选或搜索标题。新版服务启动时会从旧库的已知项目归属整理页面，升级时请同时更新服务和用户脚本。
+- **v6.6.1 自动保存状态修正**。复核期间显示 `VERIFYING`，附件待补或回填异常显示 `PARTIAL`。各账号、空间、会话和页面内容的复核次数独立。
 - **v6.6.0 原始记录和版本管理**。保存网页接口的会话详情 JSON 原文。打开空间目录里的「全部分支」切换阅读。内容发生变化时保留上一版的正文和已有原文。
 - **附件核验**。下载端和接收端核对文件大小及 SHA-256。可在脚本菜单复核磁盘文件，查看损坏、丢失、超限等问题。
 - **跨空间搜索和只读 MCP**。搜索本地最新整理版正文、标题和项目。内置关联词和词语共现搜索，可选用本机 Ollama 嵌入模型增强语义匹配。
@@ -75,7 +77,13 @@ backups/
 ├── alice@gmail.com/                  # 👤 账号 A
 │   ├── personal/                     # 🏠 个人空间
 │   │   ├── index.html                # 🔍 该空间离线目录页（支持搜索 + 返回总览）
-│   │   ├── html/                     # 🌐 仿 ChatGPT 左右对话离线网页
+│   │   ├── html/                     # 普通会话直接保存在此目录
+│   │   │   ├── 普通对话.html
+│   │   │   ├── 小说创作/             # 该项目的全部已备份会话
+│   │   │   │   ├── 角色设定.html
+│   │   │   │   └── 剧情大纲.html
+│   │   │   └── 编程开发/
+│   │   │       └── 开发计划.html
 │   │   ├── markdown/                 # 📝 带 YAML 头的纯净 Markdown（Obsidian / Typora 友好）
 │   │   ├── assets/                   # 已下载的图片和附件
 │   │   ├── asset-integrity.json      # 附件指纹和异常记录
@@ -113,8 +121,8 @@ python3 backup_server.py
 
 看到如下输出即表示本机服务已就绪：
 ```text
-[ChatGPT 本地备份服务 v6.6.0] 已启动 -> http://127.0.0.1:18765
-[ChatGPT 本地备份服务 v6.6.0] 备份根目录 -> .../chatgpt-local-backup/backups
+[ChatGPT 本地备份服务 v6.6.2] 已启动 -> http://127.0.0.1:18765
+[ChatGPT 本地备份服务 v6.6.2] 备份根目录 -> .../chatgpt-local-backup/backups
 ```
 
 #### （推荐）macOS 配置开机后台静默自启
